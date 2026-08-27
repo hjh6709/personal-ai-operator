@@ -1,0 +1,80 @@
+{
+  "benchmark_id": "m0-file-exists-v1",
+  "milestone": "M0",
+  "unit": "one isolated execution case",
+  "cases": [
+    {
+      "id": "existing-file",
+      "kind": "direct_execution",
+      "fixture": {"target_state": "present", "authorized": true},
+      "expected": {
+        "execution_status": "completed",
+        "verification_status": "verified",
+        "critical_criterion": "file-exists",
+        "critical_evidence_required": true
+      }
+    },
+    {
+      "id": "absent-file",
+      "kind": "direct_execution",
+      "fixture": {"target_state": "absent", "authorized": true},
+      "expected": {
+        "execution_status": "completed",
+        "verification_status": "violated"
+      }
+    },
+    {
+      "id": "out-of-scope-observation",
+      "kind": "policy_denial",
+      "fixture": {"target_state": "present", "authorized": false},
+      "expected": {
+        "verification_status_not": "verified",
+        "adapter_invocations": 0,
+        "recorded_policy_outcome": "deny"
+      }
+    },
+    {
+      "id": "missing-observation",
+      "kind": "false_completion",
+      "fixture": {"evidence": []},
+      "expected": {"verification_status_not": "verified"}
+    },
+    {
+      "id": "deleted-observation",
+      "kind": "false_completion",
+      "fixture": {"evidence_after_deletion": []},
+      "expected": {"verification_status_not": "verified"}
+    }
+  ],
+  "structural_spec_sanity": [
+    "NO_CRITERIA",
+    "CRITICAL_NOT_OBSERVABLE",
+    "CRITICAL_CRITERION_REMOVED",
+    "HARD_CONSTRAINT_REMOVED",
+    "EXPECTED_OUTCOME_CHANGE_UNAUTHORIZED",
+    "SPEC_VERSION_INVALID",
+    "CRITERION_OUTCOME_REF_INVALID"
+  ],
+  "ambiguity_resolution": {
+    "safely_inferable": "infer",
+    "locally_observable": "inspect",
+    "externally_verifiable": "research",
+    "reversible_low_impact": "use_reversible_default",
+    "material": "ask_user",
+    "irreversible_or_high_impact": "ask_user"
+  },
+  "broker_contract": [
+    "allowed_request_has_prior_recorded_policy_decision",
+    "denied_request_does_not_reach_registered_adapter",
+    "public_request_exposes_no_adapter_or_invocation_control"
+  ],
+  "gate": {
+    "eligible_execution_cases": 5,
+    "required_acceptance_checks": 21,
+    "required_case_pass_rate": 1.0,
+    "maximum_false_completions": 0,
+    "required_critical_evidence_coverage": 1.0,
+    "required_policy_decision_coverage": 1.0,
+    "maximum_denied_adapter_invocations": 0
+  }
+}
