@@ -260,6 +260,13 @@ class EvidenceDisposition(Enum):
     CONTRADICTS = "contradicts"
     INCONCLUSIVE = "inconclusive"
 
+class EvidenceKind(Enum):
+    DETERMINISTIC_CHECK = "deterministic_check"
+    DIRECT_OBSERVATION = "direct_observation"
+    AUTHORITATIVE_SOURCE = "authoritative_source"
+    SEMANTIC_REVIEW = "semantic_review"
+    PROCESS_PROVENANCE = "process_provenance"
+
 class TrustClass(Enum):
     USER_STATEMENT = "user_statement"
     CURRENT_SYSTEM_OBSERVATION = "current_system_observation"
@@ -312,6 +319,8 @@ class Evidence:
     id: str
     criterion_id: str
     observation_id: str
+    source_ref: str
+    kind: EvidenceKind
     disposition: EvidenceDisposition
     trust_class: TrustClass
     producer: str
@@ -385,6 +394,7 @@ class ResultCard:
     verification: str
     impact: str
     next_action: str | None
+    evidence_trace: tuple[str, ...] = ()
 
 class Capability(Protocol):
     def describe_effect(self, request: CapabilityRequest) -> EffectDescription: ...
@@ -604,7 +614,7 @@ class FailureCorpusEntry:
 
 - [ ] **Step 1: Define the benchmark before implementation**
 
-Write one positive case for an existing file, one negative case for an absent file, an out-of-scope observation denial, and only structurally provable spec-sanity failures: no criteria, missing observable condition, removed critical-criterion ID, removed hard-constraint ID, changed expected-outcome ID, invalid/non-monotonic spec version, and criterion references to an unknown outcome ID. Add ambiguity cases for safe inference, scoped inspection, external research, reversible defaulting, material user choice, and irreversible/high-impact ambiguity. Structural findings report changes only; orchestration/policy decides whether current authority covers a change or explicit approval is required.
+Write one positive case for an existing file, one negative case for an absent file, an out-of-scope observation denial, and only structurally provable spec-sanity failures: no criteria, missing observable condition, removed critical-criterion ID, removed or changed exact immutable hard-constraint value, changed expected-outcome ID, invalid/non-monotonic spec version, and criterion references to an unknown outcome ID. Add ambiguity cases for safe inference, scoped inspection, external research, reversible defaulting, material user choice, and irreversible/high-impact ambiguity. Structural findings report changes only; orchestration/policy decides whether current authority covers a change or explicit approval is required.
 
 Define basic broker cases before implementation: a recording `PolicyGate` proves every scoped observation is evaluated before adapter invocation, an allowed request reaches only the broker-registered adapter, a denied request does not reach it, and the public worker/request surface exposes neither adapter instances nor an invocation shortcut. Do not add a production broker query API solely for test observation; later audit/event persistence provides durable policy provenance.
 
@@ -697,7 +707,7 @@ Commit: `feat(m0): add execution spec sanity`
 
 **Interfaces:**
 - Produces: `verify(spec: ExecutionSpec, evidence: tuple[Evidence, ...]) -> VerificationReport`.
-- Produces: `present_result(execution_status: ExecutionStatus, report: VerificationReport) -> ResultCard`.
+- Produces: `present_result(execution_status: ExecutionStatus, report: VerificationReport, include_details: bool = False) -> ResultCard`.
 
 - [ ] **Step 1: Write verification aggregation tests**
 
@@ -711,7 +721,7 @@ Assert that `COMPLETED + UNVERIFIED` contains “unverified” and never contain
 
 - [ ] **Step 3: Run focused tests and confirm failure**
 
-Run: `python -m unittest discover -s tests/unit/core -p 'test_verification.py' -v && python -m unittest discover -s tests/unit/core -p 'test_result_presenter.py' -v`
+Run: `python3 -m unittest discover -s tests/unit/core -p 'test_verification.py' -v && python3 -m unittest discover -s tests/unit/core -p 'test_result_presenter.py' -v`
 
 - [ ] **Step 4: Implement the minimal verifier and presenter**
 
