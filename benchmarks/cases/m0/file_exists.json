@@ -51,7 +51,7 @@
     "CRITICAL_NOT_OBSERVABLE",
     "CRITICAL_CRITERION_REMOVED",
     "HARD_CONSTRAINT_REMOVED",
-    "EXPECTED_OUTCOME_CHANGE_UNAUTHORIZED",
+    "EXPECTED_OUTCOME_CHANGED",
     "SPEC_VERSION_INVALID",
     "CRITERION_OUTCOME_REF_INVALID"
   ],
@@ -64,7 +64,7 @@
     "irreversible_or_high_impact": "ask_user"
   },
   "broker_contract": [
-    "allowed_request_has_prior_recorded_policy_decision",
+    "recording_policy_gate_precedes_allowed_adapter_invocation",
     "denied_request_does_not_reach_registered_adapter",
     "public_request_exposes_no_adapter_or_invocation_control"
   ],

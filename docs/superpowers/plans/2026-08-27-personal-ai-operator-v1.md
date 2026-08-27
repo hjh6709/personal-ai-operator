@@ -604,9 +604,9 @@ class FailureCorpusEntry:
 
 - [ ] **Step 1: Define the benchmark before implementation**
 
-Write one positive case for an existing file, one negative case for an absent file, an out-of-scope observation denial, and only structurally provable spec-sanity failures: no criteria, missing observable condition, removed critical-criterion ID, removed hard-constraint ID, changed expected-outcome ID without current authority, invalid/non-monotonic spec version, and criterion references to an unknown outcome ID. Add ambiguity cases for safe inference, scoped inspection, external research, reversible defaulting, material user choice, and irreversible/high-impact ambiguity.
+Write one positive case for an existing file, one negative case for an absent file, an out-of-scope observation denial, and only structurally provable spec-sanity failures: no criteria, missing observable condition, removed critical-criterion ID, removed hard-constraint ID, changed expected-outcome ID, invalid/non-monotonic spec version, and criterion references to an unknown outcome ID. Add ambiguity cases for safe inference, scoped inspection, external research, reversible defaulting, material user choice, and irreversible/high-impact ambiguity. Structural findings report changes only; orchestration/policy decides whether current authority covers a change or explicit approval is required.
 
-Define basic broker cases before implementation: every scoped observation has a recorded policy decision, an allowed request reaches only the broker-registered adapter, a denied request does not reach it, and the public worker/request surface exposes neither adapter instances nor an invocation shortcut.
+Define basic broker cases before implementation: a recording `PolicyGate` proves every scoped observation is evaluated before adapter invocation, an allowed request reaches only the broker-registered adapter, a denied request does not reach it, and the public worker/request surface exposes neither adapter instances nor an invocation shortcut. Do not add a production broker query API solely for test observation; later audit/event persistence provides durable policy provenance.
 
 Create the exact dependency-free project metadata and generated-file exclusions:
 
@@ -630,7 +630,7 @@ Assert that the positive case yields `COMPLETED + VERIFIED` with evidence linked
 
 - [ ] **Step 3: Run the M0 suite and record the red state**
 
-Run: `python -m unittest discover -s tests/acceptance/m0 -v`
+Run: `python3 -m unittest discover -s tests/acceptance/m0 -v`
 
 Expected: import failures for the not-yet-created `pao` package. Record the command and failure summary in `docs/benchmarks/m0-gate.md`.
 
@@ -662,21 +662,21 @@ Commit: `test(m0): define core execution acceptance gate`
 
 - [ ] **Step 1: Write unit tests for every sanity rejection**
 
-Include exact finding codes: `NO_CRITERIA`, `CRITICAL_NOT_OBSERVABLE`, `CRITICAL_CRITERION_REMOVED`, `HARD_CONSTRAINT_REMOVED`, `EXPECTED_OUTCOME_CHANGE_UNAUTHORIZED`, `SPEC_VERSION_INVALID`, and `CRITERION_OUTCOME_REF_INVALID`. Add intent-table tests and legal/illegal execution-state transitions, including versioned plans that cannot mutate the spec.
+Include exact finding codes: `NO_CRITERIA`, `CRITICAL_NOT_OBSERVABLE`, `CRITICAL_CRITERION_REMOVED`, `HARD_CONSTRAINT_REMOVED`, `EXPECTED_OUTCOME_CHANGED`, `SPEC_VERSION_INVALID`, and `CRITERION_OUTCOME_REF_INVALID`. Add intent-table tests and legal/illegal execution-state transitions, including versioned plans that cannot mutate the spec. `check_spec` reports structural changes and does not decide whether they are authorized.
 
 - [ ] **Step 2: Run the focused tests and confirm failure**
 
-Run: `python -m unittest discover -s tests/unit/core -p 'test_spec_sanity.py' -v && python -m unittest discover -s tests/unit/core -p 'test_intent.py' -v && python -m unittest discover -s tests/unit/core -p 'test_state_machine.py' -v`
+Run: `python3 -m unittest discover -s tests/unit/core -p 'test_spec_sanity.py' -v && python3 -m unittest discover -s tests/unit/core -p 'test_intent.py' -v && python3 -m unittest discover -s tests/unit/core -p 'test_state_machine.py' -v`
 
 Expected: failure because `check_spec` is absent.
 
 - [ ] **Step 3: Implement only the domain values and sanity rules required by the tests**
 
-Use frozen dataclasses and enums. Implement the ambiguity policy as a deterministic decision table and the state machine as explicit allowed transitions. M0 compares stable IDs, authority records, versions, and structured references only. It must not use heuristic token overlap, embeddings, string similarity, or other natural-language matching and must not claim to detect semantic equivalence or semantic goal weakening. Do not introduce a framework, database model, or model call.
+Use frozen dataclasses and enums. Implement the ambiguity policy as a deterministic decision table and the state machine as explicit allowed transitions. M0 compares stable IDs, versions, and structured references only. It reports structural changes without consulting or inferring authority. It must not use heuristic token overlap, embeddings, string similarity, or other natural-language matching and must not claim to detect semantic equivalence or semantic goal weakening. Do not introduce a framework, database model, or model call.
 
 - [ ] **Step 4: Run unit and M0 acceptance tests**
 
-Run: `python -m unittest discover -s tests/unit/core -p 'test_spec_sanity.py' -v && python -m unittest discover -s tests/unit/core -p 'test_intent.py' -v && python -m unittest discover -s tests/unit/core -p 'test_state_machine.py' -v`
+Run: `python3 -m unittest discover -s tests/unit/core -p 'test_spec_sanity.py' -v && python3 -m unittest discover -s tests/unit/core -p 'test_intent.py' -v && python3 -m unittest discover -s tests/unit/core -p 'test_state_machine.py' -v`
 
 Expected: unit tests pass; M0 acceptance remains red because execution and verification are absent.
 

@@ -8,7 +8,10 @@ from pao.domain.effect import (
     CapabilityRequest,
     EffectCategory,
     EffectDescription,
+    EffectRequest,
     Externality,
+    PolicyDecision,
+    PolicyOutcome,
     ResourceCost,
     Reversibility,
 )
@@ -16,7 +19,7 @@ from pao.domain.effect import (
 
 @dataclass
 class RecordingObservationCapability:
-    calls: int = 0
+    events: list[str]
 
     def describe_effect(self, request: CapabilityRequest) -> EffectDescription:
         return EffectDescription(
@@ -32,11 +35,35 @@ class RecordingObservationCapability:
         )
 
     def _execute(self, request: CapabilityRequest) -> CapabilityReceipt:
-        self.calls += 1
+        self.events.append("adapter")
         return CapabilityReceipt(
             invocation_id="assigned-by-broker",
             committed=False,
             observation=None,
+        )
+
+
+@dataclass
+class RecordingPolicyGate:
+    events: list[str]
+
+    def decide(
+        self,
+        effect: EffectRequest,
+        current_authority: AuthorityContext,
+    ) -> PolicyDecision:
+        allowed = any(
+            grant.operation == effect.description.operation
+            and grant.target == effect.description.target
+            for grant in current_authority.current_user_grants
+        )
+        outcome = PolicyOutcome.ALLOW if allowed else PolicyOutcome.DENY
+        self.events.append(f"policy:{outcome.value}")
+        return PolicyDecision(
+            invocation_id=effect.invocation_id,
+            outcome=outcome,
+            reason_code="scope_match" if allowed else "scope_mismatch",
+            approval_scope=None,
         )
 
 
@@ -58,24 +85,32 @@ def authority(target: str) -> AuthorityContext:
 
 class PolicyBrokerAcceptanceTest(unittest.TestCase):
     def test_allowed_observation_has_recorded_policy_decision_before_adapter(self) -> None:
-        capability = RecordingObservationCapability()
-        broker = EffectBroker.with_capabilities({"filesystem.exists": capability})
+        events: list[str] = []
+        capability = RecordingObservationCapability(events=events)
+        policy_gate = RecordingPolicyGate(events)
+        broker = EffectBroker.with_capabilities(
+            {"filesystem.exists": capability},
+            policy_gate=policy_gate,
+        )
         request = CapabilityRequest("filesystem.exists", "/allowed", {})
 
-        receipt = broker.invoke("filesystem.exists", request, authority("/allowed"))
+        broker.invoke("filesystem.exists", request, authority("/allowed"))
 
-        self.assertEqual(1, capability.calls)
-        self.assertTrue(broker.policy_decision_for(receipt.invocation_id).is_allow)
+        self.assertEqual(["policy:allow", "adapter"], events)
 
     def test_denied_observation_never_reaches_adapter(self) -> None:
-        capability = RecordingObservationCapability()
-        broker = EffectBroker.with_capabilities({"filesystem.exists": capability})
+        events: list[str] = []
+        capability = RecordingObservationCapability(events=events)
+        policy_gate = RecordingPolicyGate(events)
+        broker = EffectBroker.with_capabilities(
+            {"filesystem.exists": capability},
+            policy_gate=policy_gate,
+        )
         request = CapabilityRequest("filesystem.exists", "/denied", {})
 
-        receipt = broker.invoke("filesystem.exists", request, authority("/allowed"))
+        broker.invoke("filesystem.exists", request, authority("/allowed"))
 
-        self.assertEqual(0, capability.calls)
-        self.assertTrue(broker.policy_decision_for(receipt.invocation_id).is_deny)
+        self.assertEqual(["policy:deny"], events)
 
     def test_public_request_cannot_select_an_adapter_or_supply_invocation_id(self) -> None:
         fields = set(CapabilityRequest.__dataclass_fields__)

@@ -65,14 +65,14 @@ class SpecSanityAcceptanceTest(unittest.TestCase):
         candidate = replace(prior, constraints=(), version=2)
         self.assertIn("HARD_CONSTRAINT_REMOVED", finding_codes(candidate, prior))
 
-    def test_rejects_changed_expected_outcome_id_without_approval_path(self) -> None:
+    def test_reports_changed_expected_outcome_id(self) -> None:
         prior = valid_spec()
         candidate = replace(
             prior,
             expected_outcome=ExpectedOutcome("different-outcome", "Something else"),
             version=2,
         )
-        self.assertIn("EXPECTED_OUTCOME_CHANGE_UNAUTHORIZED", finding_codes(candidate, prior))
+        self.assertIn("EXPECTED_OUTCOME_CHANGED", finding_codes(candidate, prior))
 
     def test_rejects_non_monotonic_spec_version(self) -> None:
         prior = valid_spec()
