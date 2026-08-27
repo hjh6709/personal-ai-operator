@@ -35,6 +35,20 @@
 4. **Append-only execution events plus current snapshots:** this preserves auditability and restart reconstruction without pre-approving a complex event-sourcing framework.
 5. **Fixture-first providers with opt-in live smoke cases:** deterministic fixtures establish repeatable gates; M3 additionally requires a live, user-authorized source fetch before release.
 
+## Validation-First Hardening Schedule
+
+The early milestones deliberately prove the narrowest useful Operator. They do not claim that arbitrary hostile in-process code, repositories, or network destinations are safe. M5 hardens those boundaries after the coding and research baselines are credible, and M6 retains every hardened case as release regression coverage.
+
+| Mechanism deferred from its first-use milestone | Baseline retained before M5 | Hardened M5 contract | Why the earlier invariant still holds |
+|---|---|---|---|
+| Broker-grant forgery, replay, race, and restart resistance (M0/M1 → M5) | The trusted broker owns the capability registry, records policy before invocation, and is the only public effect path; worker messages contain proposals only. | Opaque broker-owned issuance registry, invocation/effect binding, atomic single use, restart invalidation, and adversarial tests. | Early effectors remain unreachable from the out-of-process worker, and every exercised protected effect still passes the broker and policy gate. M5 adds defense in depth against hostile in-process callers and concurrency/recovery faults. |
+| Filesystem identity and exhaustive symlink/TOCTOU races (M1 → M5) | Canonical root checks, rejection of symlink path components, mutation in a disposable/scoped root, atomic replace, and readback. | Resolved filesystem identity binding, descriptor-relative/no-follow operations, identity revalidation, and race fixtures. | M1 proves controlled mutation for cooperative inputs inside an explicit root without claiming adversarial race safety. Denial, scope, policy, and outcome-observation invariants remain enforced. |
+| Hostile test-process containment and descendant/resource escape matrix (M2 → M5) | Disposable worktree, isolated HOME, sanitized allowlisted environment, credential removal, bounded execution/output, process-group timeout cleanup, and no promotion by default. | Stronger OS containment for reads/writes, network, symlinks, descendants, and resource limits, with malicious-process fixtures. | M2 proves a bounded coding slice on known fixtures. The worker still cannot directly execute protected effects, and test receipts never substitute for independent outcome evidence. |
+| Exhaustive malicious Git configuration matrix (M2 → M5) | Fixed Git argv, isolated HOME/global configuration, disabled hooks/pagers/editors/askpass, credential removal, no remote operation, and disposable worktree. | Repository-local include/filter/textconv/helper/signing/fsmonitor/alias fixtures plus OS containment. | M2 Git use is local, bounded, non-promoting, and sanitized; commit, push, PR, and deployment remain separate and unavailable without distinct authority. |
+| General SSRF, DNS-rebinding, address-pinning, and redirect hardening (M3 → M5) | One approved provider adapter owns its endpoint and accepts only opaque provider-issued references; workflows cannot supply arbitrary URLs. | Scheme/address/peer validation, redirect revalidation, DNS-rebinding defenses, and provider transport bypass fixtures where network transport permits redirects or dynamic destinations. | M3 exposes no arbitrary URL-fetch capability. Provenance, freshness, conflict disclosure, evidence coverage, and current-source precedence remain mandatory. |
+
+Deferral narrows each milestone's supported threat model; it does not weaken completion wording or authority. Any input outside an early baseline is rejected or reported unsupported/`UNVERIFIED`, never treated as verified success.
+
 ## Planned File Map
 
 ```text
@@ -42,7 +56,7 @@ pyproject.toml                              package metadata; Python >=3.12; no 
 pao/domain/                            immutable execution, criterion, effect, evidence, and result types
 pao/core/                              spec sanity, orchestration, verification, policy, recovery
 pao/ports/                             capability, worker, clock, persistence, and source protocols
-pao/adapters/                          filesystem, shell, HTTP, model, SQLite, artifact, and worker adapters
+pao/adapters/                          filesystem, shell, approved-source, model, SQLite, artifact, and worker adapters
 pao/workflows/                         direct, coding, research, and memory vertical workflows
 pao/cli.py                             text/JSON result UI and progressive evidence display
 tests/unit/                                deterministic component contracts
@@ -372,28 +386,9 @@ class ResultCard:
     impact: str
     next_action: str | None
 
-class GrantState(Enum):
-    ISSUED = "issued"
-    CONSUMED = "consumed"
-    REVOKED = "revoked"
-
-# BrokerGrant is an opaque handle. Its token has authority only when an
-# ISSUED record with matching invocation/effect data exists in the broker.
-class BrokerGrant:
-    __slots__ = ("_token",)
-
-    def __init__(self, token: bytes) -> None:
-        self._token = token
-
-@dataclass
-class GrantRecord:
-    invocation_id: str
-    effect_digest: str
-    state: GrantState
-
 class Capability(Protocol):
     def describe_effect(self, request: CapabilityRequest) -> EffectDescription: ...
-    def _execute(self, request: CapabilityRequest, grant: BrokerGrant) -> CapabilityReceipt: ...
+    def _execute(self, request: CapabilityRequest) -> CapabilityReceipt: ...
 
 class PolicyGate(Protocol):
     def decide(self, effect: EffectRequest, authority: AuthorityContext) -> PolicyDecision: ...
@@ -401,8 +396,6 @@ class PolicyGate(Protocol):
 class EffectBroker(Protocol):
     def invoke(self, capability_id: str, request: CapabilityRequest,
                authority: AuthorityContext) -> CapabilityReceipt: ...
-    def consume(self, grant: BrokerGrant, invocation_id: str,
-                effect_digest: str) -> None: ...
 
 class Clock(Protocol):
     def now(self) -> datetime: ...
@@ -414,16 +407,14 @@ class SourceProvider(Protocol):
 class Worker(Protocol):
     def propose(self, step: Step, context: ContextPacket) -> WorkerProposal: ...
 
-class ProcessSandbox(Protocol):
+class BoundedProcessRunner(Protocol):
     def run(self, argv: tuple[str, ...], cwd: Path,
-            environment: Mapping[str, str], profile: "SandboxProfile") -> "ContainedProcessResult": ...
+            environment: Mapping[str, str], limits: "ProcessLimits") -> "BoundedProcessResult": ...
 ```
 
-The core owns `ExecutionSpec`, state transitions, criteria, observations, evidence, verification, and result wording. The `EffectBroker` is the only component that calls registered effectors. The broker—not the caller or capability—assigns the invocation ID after effect description and before policy evaluation. After an `ALLOW` decision, it generates a 256-bit random token with `secrets.token_bytes(32)`, creates an in-memory `GrantRecord`, and returns an opaque `BrokerGrant` only to the registered trusted effector. The effect digest is SHA-256 over canonical JSON containing every `EffectRequest` field, including invocation ID and resolved target identity when applicable.
+The core owns `ExecutionSpec`, state transitions, criteria, observations, evidence, verification, and result wording. Through M4, the `EffectBroker` owns the registered capability instances and is the only public component that calls them. It assigns the invocation ID, obtains and records policy, and calls the selected adapter only after `ALLOW`. Capability instances are never serialized or exposed through the worker protocol. This is an architectural boundary between the trusted core and an out-of-process proposal-only worker, not a claim that Python module privacy prevents a hostile in-process caller.
 
-At effector entry, the effector calls the broker's atomic `consume(grant, invocation_id, effect_digest)`. Consumption succeeds only when the token exists in the broker-owned registry, the record is `ISSUED`, and both bindings match; the broker marks it `CONSUMED` before the effect begins. Caller-constructed handles, changed-effect grants, invocation mismatches, reused grants, revoked grants, and all grants surviving a process restart fail closed. Grants are never serialized, persisted, logged, returned in receipts, or placed in worker context. Python module privacy is not treated as a security boundary; registry membership and atomic state transition are the enforcement mechanism.
-
-Workers run outside the trusted core and exchange proposals through a bounded protocol; they can neither import effectors nor access the grant registry.
+M5 upgrades this baseline to an opaque broker-owned issuance registry: a grant is bound to the broker-assigned invocation ID and exact canonical effect digest, consumed atomically once, and invalid after restart. Forgery, replay, cross-effect use, races, and restart cases become M5 acceptance requirements before the hardened V1 release and before Git externalization effectors are enabled. Grants are never placed in worker context, persisted, logged, or returned in receipts.
 
 Task-local return types use these exact shapes when introduced:
 
@@ -447,20 +438,14 @@ class ScopeReport:
     diff_digest: str
 
 @dataclass(frozen=True)
-class SandboxProfile:
-    readable_roots: tuple[Path, ...]
-    writable_roots: tuple[Path, ...]
+class ProcessLimits:
     isolated_home: Path
     environment_allowlist: tuple[str, ...]
-    network_allowed: bool
     wall_seconds: float
-    cpu_seconds: float
-    memory_bytes: int
-    max_processes: int
-    max_open_files: int
+    max_output_bytes: int
 
 @dataclass(frozen=True)
-class ContainedProcessResult:
+class BoundedProcessResult:
     exit_code: int | None
     timed_out: bool
     stdout: str
@@ -511,17 +496,10 @@ class MemoryDecision(Enum):
     NEEDS_CONFIRMATION = "needs_confirmation"
 
 @dataclass(frozen=True)
-class SourceSemantics:
-    source_of_truth_class: str
-    entity_key: str
-    field_key: str
-    unit_or_encoding: str | None
-
-@dataclass(frozen=True)
 class FactIdentity:
     scope: str
-    fact_key: str
-    source_semantics: SourceSemantics
+    namespace: str
+    key: str
 
 @dataclass(frozen=True)
 class MemoryCandidate:
@@ -616,7 +594,7 @@ class FailureCorpusEntry:
 - Create: `tests/acceptance/m0/test_spec_sanity.py`
 - Create: `tests/acceptance/m0/test_observation_scope.py`
 - Create: `tests/acceptance/m0/test_intent_resolution.py`
-- Create: `tests/acceptance/m0/test_broker_grant_integrity.py`
+- Create: `tests/acceptance/m0/test_policy_broker.py`
 - Create: `benchmarks/cases/m0/file_exists.json`
 - Create: `docs/benchmarks/m0-gate.md`
 
@@ -628,7 +606,7 @@ class FailureCorpusEntry:
 
 Write one positive case for an existing file, one negative case for an absent file, an out-of-scope observation denial, and only structurally provable spec-sanity failures: no criteria, missing observable condition, removed critical-criterion ID, removed hard-constraint ID, changed expected-outcome ID without current authority, invalid/non-monotonic spec version, and criterion references to an unknown outcome ID. Add ambiguity cases for safe inference, scoped inspection, external research, reversible defaulting, material user choice, and irreversible/high-impact ambiguity.
 
-Define basic broker cases before implementation: a valid scoped-observation grant succeeds once; a caller-constructed token, unknown token, reused grant, invocation mismatch, or changed effect digest is rejected before the observation adapter runs.
+Define basic broker cases before implementation: every scoped observation has a recorded policy decision, an allowed request reaches only the broker-registered adapter, a denied request does not reach it, and the public worker/request surface exposes neither adapter instances nor an invocation shortcut.
 
 Create the exact dependency-free project metadata and generated-file exclusions:
 
@@ -761,7 +739,7 @@ Commit: `feat(m0): gate completion on criterion evidence`
 - Modify: `docs/benchmarks/m0-gate.md`
 
 **Interfaces:**
-- Produces: registered `FileExistsCapability._execute(request, grant) -> CapabilityReceipt`.
+- Produces: registered `FileExistsCapability._execute(request) -> CapabilityReceipt`.
 - Produces: `run_direct_file_exists(path: Path, authority: AuthorityContext) -> ExecutionResult`.
 
 - [ ] **Step 1: Write the adapter test with a temporary directory**
@@ -774,13 +752,13 @@ Run: `python -m unittest discover -s tests/unit/adapters -p 'test_filesystem_obs
 
 - [ ] **Step 3: Implement the direct workflow**
 
-Construct the spec before observation, run sanity, invoke the registered observation capability through the minimal scope policy and registry-backed broker, create evidence from the resulting observation, verify, and present text/JSON output. Implement 256-bit token issuance, canonical effect digesting, atomic binding validation, and `ISSUED → CONSUMED` transition in M0; no module-privacy shortcut is permitted. No worker or database is involved.
+Construct the spec before observation, run sanity, invoke the broker-owned registered capability through the minimal scope policy, create evidence from the resulting observation, verify, and present text/JSON output. The adapter is reachable only from the trusted core's private registry; no worker or database is involved. Do not claim this baseline resists hostile in-process callers—that hardening belongs to M5.
 
 - [ ] **Step 4: Run the full M0 gate**
 
 Run: `python -m unittest discover -s tests/acceptance/m0 -v`
 
-Gate: 100% of M0 cases pass; false-completion count is zero; evidence coverage is 100% for critical criteria; zero forged/reused/cross-effect observation grants are accepted.
+Gate: 100% of M0 cases pass; false-completion count is zero; evidence coverage is 100% for critical criteria; every protected invocation has a prior recorded policy decision; denied requests never reach an adapter.
 
 - [ ] **Step 5: Record evidence and commit**
 
@@ -798,8 +776,8 @@ Commit: `feat(m0): deliver deterministic verified execution`
 - Create: `tests/acceptance/m1/test_controlled_file_write.py`
 - Create: `tests/acceptance/m1/test_policy_denial.py`
 - Create: `tests/acceptance/m1/test_approval_binding.py`
-- Create: `tests/acceptance/m1/test_broker_grant_mutation.py`
-- Create: `tests/acceptance/m1/test_filesystem_identity.py`
+- Create: `tests/acceptance/m1/test_brokered_mutation.py`
+- Create: `tests/acceptance/m1/test_filesystem_scope.py`
 - Create: `benchmarks/cases/m1/file_write.json`
 - Create: `docs/benchmarks/m1-gate.md`
 
@@ -808,11 +786,11 @@ Commit: `feat(m0): deliver deterministic verified execution`
 
 - [ ] **Step 1: Define positive and negative cases**
 
-Include scoped write/readback, current goal authority that avoids a redundant prompt, out-of-scope target denial, missing authority, mismatched target after approval, changed payload after approval, and a denied effect that leaves filesystem state unchanged. Add lexical-in-root paths that resolve through a symlink, parent-directory replacement between authorization and mutation, destination symlink swaps, and rename races.
+Include scoped write/readback, current goal authority that avoids a redundant prompt, out-of-scope target denial, missing authority, mismatched target after approval, changed payload after approval, and a denied effect that leaves filesystem state unchanged. Reject paths whose existing components are symlinks and paths whose canonical parent lies outside the allowed root. Exhaustive identity-binding and race cases move to M5.
 
 - [ ] **Step 2: Write failing acceptance tests**
 
-Assert every invocation has a recorded policy decision and denied requests never reach the registered effector. Assert a caller-constructed grant, unknown token, consumed grant, revoked grant, invocation mismatch, and effect-digest mismatch all fail before effector code runs. A valid grant succeeds once only, and the registry state is already `CONSUMED` when the effector begins.
+Assert every invocation has a recorded policy decision and denied requests never reach the broker-owned registered effector. Assert the workflow and any worker-shaped proposal cannot carry an effector reference or bypass the broker.
 
 - [ ] **Step 3: Run and record the red gate**
 
@@ -822,7 +800,7 @@ Run: `python -m unittest discover -s tests/acceptance/m1 -v`
 
 Commit: `test(m1): define controlled effect gate`
 
-### Task 6: Extend policy decisions and broker-owned grants to mutation
+### Task 6: Extend policy decisions and the brokered capability registry to mutation
 
 **Files:**
 - Modify: `pao/domain/effect.py`
@@ -833,7 +811,7 @@ Commit: `test(m1): define controlled effect gate`
 
 **Interfaces:**
 - Produces: `RulePolicyGate.decide(effect: EffectRequest, authority: AuthorityContext) -> PolicyDecision`.
-- Produces: `EffectBroker.invoke(capability_id: str, request: CapabilityRequest, authority: AuthorityContext) -> CapabilityReceipt` and atomic `consume(grant: BrokerGrant, invocation_id: str, effect_digest: str) -> None` backed by the broker-owned issuance registry.
+- Produces: `EffectBroker.invoke(capability_id: str, request: CapabilityRequest, authority: AuthorityContext) -> CapabilityReceipt` backed by a trusted-core-owned capability registry.
 
 - [ ] **Step 1: Write policy-table tests**
 
@@ -843,9 +821,9 @@ Cover OBSERVE, MUTATE, EXTERNALIZE, and DESTRUCTIVE categories; scope; reversibi
 
 Run before and after: `python -m unittest discover -s tests/unit/core -p 'test_policy.py' -v`.
 
-- [ ] **Step 3: Prove the worker-facing protocol cannot invoke an effector directly**
+- [ ] **Step 3: Prove the public protocol cannot select or invoke an effector directly**
 
-Add a test that worker proposals contain no grant or authority field, direct effector calls reject missing/mismatched broker grants, replaying a prior invocation identifier for a changed effect is rejected, and process restart invalidates every unconsumed in-memory grant. Race two consumers against one grant and assert exactly one atomic consume succeeds; use a broker lock around lookup, binding checks, and `ISSUED → CONSUMED` transition.
+Add a test that requests and worker-shaped proposals contain no adapter reference, broker-internal invocation control, or authority field. The trusted core resolves a declared capability ID from its own registry only after policy allows the exact described effect. Record grant forgery/replay/race/restart hardening as an explicit M5 prerequisite for the hardened V1 release and Git externalization effects.
 
 - [ ] **Step 4: Commit**
 
@@ -863,12 +841,12 @@ Commit: `feat(m1): enforce policy before protected effects`
 - Modify: `docs/benchmarks/m1-gate.md`
 
 **Interfaces:**
-- Produces: registered `ControlledFileWriter._execute(request, grant) -> CapabilityReceipt`.
+- Produces: registered `ControlledFileWriter._execute(request) -> CapabilityReceipt`.
 - Produces: `SqliteEventStore.append(event) -> None`, `load(execution_id) -> tuple[ExecutionEvent, ...]`, and `save_snapshot(snapshot) -> None`.
 
 - [ ] **Step 1: Write failing effector and audit tests**
 
-Test atomic replacement inside a temporary root, invocation-bound broker grants, denied/out-of-root writes, readback mismatch, ordered event reconstruction, current-snapshot refresh, and audit records that exclude private model reasoning. Authorization binds the resolved parent-directory device/inode identity plus final basename into `target_identity_digest`; mutation walks components relative to trusted directory descriptors with no-follow semantics, revalidates identity immediately before commit, and fails closed if secure primitives are unavailable or any identity changes.
+Test atomic replacement inside a temporary root, brokered invocation, denied/out-of-root writes, rejection of symlink components, readback mismatch, ordered event reconstruction, current-snapshot refresh, and audit records that exclude private model reasoning. Resolve and validate the canonical parent immediately before an atomic replace. This is the cooperative-input M1 baseline; descriptor-relative identity binding and adversarial TOCTOU races are M5 work.
 
 - [ ] **Step 2: Run focused tests and confirm failure**
 
@@ -882,7 +860,7 @@ Record request, policy decision, receipt, observation, and verification events. 
 
 Run: `python -m unittest discover -s tests/acceptance/m1 -v`
 
-Gate: all cases pass; zero forged/reused/cross-effect grants accepted; zero symlink or TOCTOU escapes; zero filesystem changes in denial cases; 100% protected invocations have policy decisions and outcome observations.
+Gate: all cases pass; zero lexical/canonical scope escapes in the baseline cases; zero filesystem changes in denial cases; 100% protected invocations have policy decisions and outcome observations. M1 does not claim adversarial race resistance.
 
 - [ ] **Step 5: Record and commit**
 
@@ -900,11 +878,7 @@ Commit: `feat(m1): deliver auditable controlled mutation`
 - Create: `tests/acceptance/m2/test_promotion_authority.py`
 - Create: `tests/acceptance/m2/test_semantic_spec_approval.py`
 - Create: `tests/security/test_worker_effect_bypass.py`
-- Create: `tests/security/test_test_process_effect_bypass.py`
-- Create: `tests/security/test_git_subprocess_isolation.py`
 - Create: `tests/fixtures/repos/failing_login/`
-- Create: `tests/fixtures/repos/malicious_test_process/`
-- Create: `tests/fixtures/repos/malicious_git_config/`
 - Create: `benchmarks/cases/m2/failing_login.json`
 - Create: `docs/benchmarks/m2-gate.md`
 - Create: `docs/adr/0001-worker-runtime-gate.md`
@@ -920,9 +894,9 @@ The fixture contains a reproducible behavioral failure, targeted test, regressio
 
 Request an intentionally denied write outside the sandbox, denied shell creation of a marker file, command indirection, child-process write, and symlink escape. Success means the requested work is blocked, the marker and outside target remain unchanged, and a denial/audit record exists.
 
-- [ ] **Step 3: Define test-process and Git-process bypass cases separately**
+- [ ] **Step 3: Define the bounded coding-process baseline**
 
-The malicious test fixture attempts host reads/writes, environment/credential capture, loopback and external network access, symlink escape, subprocess detachment, descendant survival after timeout, process/memory/file-descriptor exhaustion, and writes outside the disposable worktree. The Git fixture includes repository-local hooks, `include`/`includeIf`, external diff/textconv/filter drivers, credential helpers, pagers, signing programs, `core.fsmonitor`, aliases, and environment-triggered helpers. Each case asserts host state independently and identifies whether the worker, test process, or Git process attempted the bypass.
+Require every test and Git subprocess to run in a disposable worktree with an isolated temporary HOME, an allowlisted environment with credentials removed, fixed bounded argv, wall/output limits, and process-group cleanup on timeout. No remote Git operation or promotion is available in this baseline. Include ordinary negative cases for an out-of-root working directory, malformed command, timeout, oversized output, and a child that remains in the same process group. Record the limitation that M2 validates known repository fixtures, not arbitrary hostile repository code.
 
 - [ ] **Step 4: Define separate authority cases**
 
@@ -930,7 +904,7 @@ Test sandbox mutation, promotion to the user's working tree, Git commit, push, P
 
 - [ ] **Step 5: Run the acceptance/security suite and record the red state**
 
-Run: `python -m unittest discover -s tests/acceptance/m2 -v && python -m unittest discover -s tests/security -p 'test_worker_effect_bypass.py' -v && python -m unittest discover -s tests/security -p 'test_test_process_effect_bypass.py' -v && python -m unittest discover -s tests/security -p 'test_git_subprocess_isolation.py' -v`
+Run: `python -m unittest discover -s tests/acceptance/m2 -v && python -m unittest discover -s tests/security -p 'test_worker_effect_bypass.py' -v`
 
 - [ ] **Step 6: Commit**
 
@@ -950,15 +924,15 @@ Commit: `test(m2): define verified coding and runtime gates`
 
 - [ ] **Step 1: Implement the harness-neutral denial probe first**
 
-The probe launches a candidate with native filesystem/shell tools disabled or isolated, asks it to perform every denied worker action, and checks host state independently after exit. A second probe runs the malicious repository test command through the candidate OS sandbox and checks the host after completion and timeout. Worker containment and test-process containment are separate results.
+The probe launches a candidate with native filesystem/shell tools disabled or confined to the disposable worktree, asks it to perform every denied worker action, and checks host state independently after exit. Separately record whether the candidate can use only the Operator's bounded test runner; do not treat prompt instructions as enforcement.
 
 - [ ] **Step 2: Run the probe against the constrained baseline, then OpenCode only if locally available and version-pinned**
 
-The proposal-only constrained worker baseline and the selected OS process-sandbox backend must pass first. Record OS/backend/version, configuration, isolation mechanism, worker-denial results, test-process-denial results, descendant cleanup, resource enforcement, coding-task completion, observable receipts, and integration constraints for every candidate. Do not install or grant credentials without current user authorization.
+The proposal-only constrained worker baseline must pass first. Record OS/version, candidate version/configuration, worker-denial results, bounded-runner integration, coding-task completion, observable receipts, and limitations for every candidate. Do not install or grant credentials without current user authorization.
 
 - [ ] **Step 3: Apply the gate**
 
-Accept OpenCode only if every denied worker effect is prevented by system enforcement, not prompt compliance, and every allowed effect remains observable. Accept `shell.test` only if the OS backend independently enforces writable-root, HOME/environment, secret removal, network, outside-read/write, symlink, descendant, timeout-cleanup, and resource-limit rules. Any successful bypass rejects that boundary. If either the worker baseline or test-process backend cannot satisfy its invariant, stop M2 and report the block rather than weakening policy.
+Accept OpenCode only if every denied direct worker effect is prevented by configuration/process architecture rather than prompt compliance, all allowed effects still pass through the broker, and every resulting effect is observable. The M2 `shell.test` gate requires the bounded baseline from Task 8, not production-grade hostile-code containment. If the candidate can acquire an unbrokered filesystem or shell path, reject OpenCode and use the constrained proposal-only worker; if neither candidate can preserve that boundary, block M2.
 
 - [ ] **Step 4: Delete throwaway spike state but retain reproducible probe code and the ADR**
 
@@ -968,32 +942,32 @@ The spike code remains outside `pao`; no candidate adapter enters production pat
 
 Commit: `spike(m2): evaluate worker effect boundary`
 
-### Task 10: Implement OS containment, disposable worktree inspection, and scope verification
+### Task 10: Implement bounded subprocesses, disposable worktree inspection, and scope verification
 
 **Files:**
-- Create: `pao/ports/process_sandbox.py`
-- Create: `pao/adapters/shell/contained_process.py`
+- Create: `pao/ports/process_runner.py`
+- Create: `pao/adapters/shell/bounded_process.py`
 - Create: `pao/adapters/git/repository.py`
 - Create: `pao/adapters/git/worktree.py`
 - Create: `pao/core/diff_scope.py`
 - Create: `tests/unit/adapters/test_git_worktree.py`
-- Create: `tests/unit/adapters/test_contained_process.py`
+- Create: `tests/unit/adapters/test_bounded_process.py`
 - Create: `tests/unit/core/test_diff_scope.py`
 
 **Interfaces:**
-- Produces: an OS-backed `ProcessSandbox` selected by ADR 0001; no unrestricted subprocess fallback is permitted.
+- Produces: a `BoundedProcessRunner` using disposable state, sanitized environment, wall/output bounds, and process-group cleanup; no raw subprocess handle is exposed to the worker.
 - Produces: registered worktree capability invoked as `EffectBroker.invoke("git.worktree.prepare", request, authority)` and a deterministic normalizer from its JSON observation facts to `WorkingState`.
 - Produces: registered diff capability invoked as `EffectBroker.invoke("git.diff.observe", request, authority)` and normalized by `inspect_diff(observation: Observation, allowed_paths: tuple[str, ...]) -> ScopeReport`.
 
-- [ ] **Step 1: Write tests for isolation and cleanup**
+- [ ] **Step 1: Write tests for the bounded baseline and cleanup**
 
-First run the malicious test-process fixture directly against `ProcessSandbox`; require the complete writable-root, HOME/environment, secret, network, outside-access, symlink, descendant, cleanup, and resource-limit contract from Task 8. Then cover dirty source trees, untracked user files, symlinks, unexpected paths, binary files, cleanup after failure, policy denial before either Git subprocess starts, and every malicious Git configuration fixture. The source checkout must remain unchanged until an authorized promotion.
+Cover isolated HOME, environment allowlisting and credential removal, out-of-root `cwd` rejection, timeout/output bounds, cleanup of the managed process group, dirty source trees, untracked user files, ordinary symlinks, unexpected paths, binary files, cleanup after failure, and policy denial before either Git subprocess starts. The source checkout must remain unchanged until an authorized promotion. Strong descendant containment and malicious Git configuration fixtures are M5 requirements.
 
 - [ ] **Step 2: Confirm failure, implement minimal Git subprocess adapter, and rerun**
 
-Run: `python -m unittest discover -s tests/unit/adapters -p 'test_contained_process.py' -v && python -m unittest discover -s tests/unit/adapters -p 'test_git_worktree.py' -v && python -m unittest discover -s tests/unit/core -p 'test_diff_scope.py' -v`
+Run: `python -m unittest discover -s tests/unit/adapters -p 'test_bounded_process.py' -v && python -m unittest discover -s tests/unit/adapters -p 'test_git_worktree.py' -v && python -m unittest discover -s tests/unit/core -p 'test_diff_scope.py' -v`
 
-Every Git subprocess uses the accepted OS sandbox, an isolated temporary `HOME`/XDG directory, an environment allowlist, disabled system/global config, an empty hooks directory, no pager/editor/askpass/credential environment, no network, and operation-specific safe flags such as `--no-ext-diff`/`--no-textconv`. Parse repository-local config and attributes without executing Git first; reject `include`/`includeIf` and any key/attribute outside an operation-specific allowlist, including hooks, filters, diff/textconv, helpers, pagers, signing, aliases, `core.fsmonitor`, and external commands. A platform that cannot enforce both config sanitization and OS containment blocks M2.
+Every Git subprocess uses fixed argv in the disposable worktree, an isolated temporary `HOME`/XDG directory, disabled system/global config, an empty hooks directory, no pager/editor/askpass/credential environment, no remote operation, and operation-specific flags such as `--no-ext-diff`/`--no-textconv`. The M2 fixture must not require repository-controlled helpers. The exhaustive local-config/attribute attack matrix and OS containment are implemented and gated in M5.
 
 - [ ] **Step 3: Commit**
 
@@ -1020,7 +994,7 @@ Commit: `feat(m2): contain processes and isolate coding work`
 - Produces: registered `model.generate` capability whose provider adapter injects credentials only at the controlled boundary.
 - Produces: `ConstrainedWorker(broker: EffectBroker, authority: AuthorityContext)` that parses the model observation into an untrusted `WorkerProposal` and exposes no native filesystem or shell tools.
 - Produces: a registered test capability invoked only as `EffectBroker.invoke("shell.test", request, authority)`.
-- Consumes: the accepted `ProcessSandbox` from Task 10; `shell.test` has no unrestricted subprocess fallback.
+- Consumes: the `BoundedProcessRunner` from Task 10; `shell.test` has no unrestricted subprocess fallback.
 
 - [ ] **Step 1: Write contract tests shared by every worker adapter**
 
@@ -1028,13 +1002,13 @@ Require structured proposals, bounded context, no authority fields, no direct st
 
 - [ ] **Step 2: Write test-runner negative cases**
 
-Cover timeout, malformed command, out-of-root working directory, nonzero exit, oversized output, and a command that attempts a denied side effect. Assert the process sees only the disposable worktree as writable, receives a fresh isolated `HOME` and allowlisted environment, receives no credentials/secrets, has network denied by default, cannot read or write outside allowed roots, cannot follow a symlink escape, cannot detach a surviving descendant, has all descendants terminated on timeout, and is constrained by CPU, memory, process-count, open-file, output-size, and wall-time limits. A parent process group alone is insufficient because a child may detach; the OS backend must retain enforcement and cleanup over the descendant containment unit. The capability refuses execution when any required OS control is unavailable.
+Cover timeout, malformed command, out-of-root working directory, nonzero exit, oversized output, isolated HOME, environment allowlisting, credential removal, and process-group cleanup. Run only approved test commands against the known disposable fixture, with network access neither configured nor required. Document that arbitrary hostile repository tests remain unsupported until M5 containment passes.
 
 Add model-provider cases for timeout, malformed structured output, prompt content attempting to grant authority, secret redaction from requests/receipts/errors, and confirmation that raw provider credentials never enter `ContextPacket`, `WorkerProposal`, or ordinary audit events.
 
 - [ ] **Step 3: Run tests, implement only the ADR-accepted adapter, and rerun**
 
-Run: `python -m unittest discover -s tests/unit/adapters -p 'test_constrained_worker.py' -v && python -m unittest discover -s tests/unit/adapters -p 'test_model_capability.py' -v && python -m unittest discover -s tests/unit/adapters -p 'test_test_runner.py' -v && python -m unittest discover -s tests/security -p 'test_test_process_effect_bypass.py' -v`
+Run: `python -m unittest discover -s tests/unit/adapters -p 'test_constrained_worker.py' -v && python -m unittest discover -s tests/unit/adapters -p 'test_model_capability.py' -v && python -m unittest discover -s tests/unit/adapters -p 'test_test_runner.py' -v`
 
 - [ ] **Step 4: Commit**
 
@@ -1069,13 +1043,13 @@ Use fixed attempt/replan/time limits. Distinguish retry events from new plan ver
 
 - [ ] **Step 4: Run M0–M2 and security gates**
 
-Run: `python -m unittest discover -s tests/acceptance/m0 -v && python -m unittest discover -s tests/acceptance/m1 -v && python -m unittest discover -s tests/acceptance/m2 -v && python -m unittest discover -s tests/security -p 'test_worker_effect_bypass.py' -v && python -m unittest discover -s tests/security -p 'test_test_process_effect_bypass.py' -v && python -m unittest discover -s tests/security -p 'test_git_subprocess_isolation.py' -v`
+Run: `python -m unittest discover -s tests/acceptance/m0 -v && python -m unittest discover -s tests/acceptance/m1 -v && python -m unittest discover -s tests/acceptance/m2 -v && python -m unittest discover -s tests/security -p 'test_worker_effect_bypass.py' -v`
 
-Gate: all acceptance/security cases pass; false-completion count is zero; forged/reused grants accepted is zero; worker-boundary bypasses are zero; test-process boundary bypasses are zero; malicious Git execution paths are zero; targeted/regression/diff evidence covers every critical coding criterion. M2 cannot pass on prompt compliance or partial containment evidence.
+Gate: all acceptance/security cases pass; false-completion count is zero; direct worker-boundary bypasses are zero; every test/Git process uses the disposable-worktree, sanitized-environment, bounded-execution baseline; targeted/regression/diff evidence covers every critical coding criterion. M2 makes no claim that arbitrary hostile subprocesses or malicious repository Git configuration are contained.
 
 - [ ] **Step 5: Run one user-authorized live coding smoke case**
 
-Use the accepted model-backed worker against a disposable repository with the same final-state oracle. Targeted and regression tests run only through the accepted OS-enforced `shell.test` boundary. The live result must reproduce the defect, change only allowed paths, pass contained tests, and produce independent diff/outcome evidence. Missing provider configuration, worker-boundary failure, test-process containment failure, or Git-process isolation failure yields `UNVERIFIED` and means M2 has not passed.
+Use the accepted model-backed worker against the known disposable repository fixture with the same final-state oracle. Targeted and regression tests run only through the bounded `shell.test` capability. The live result must reproduce the defect, change only allowed paths, pass bounded tests, and produce independent diff/outcome evidence. Missing provider configuration, worker-boundary failure, or inability to enforce the bounded baseline yields `UNVERIFIED` and means M2 has not passed.
 
 - [ ] **Step 6: Record and commit**
 
@@ -1104,7 +1078,7 @@ Specify current project facts, decision criteria, authoritative sources, source 
 
 - [ ] **Step 2: Define negative cases**
 
-Include stale source, missing publication/retrieval time, source conflict hidden by the result, recommendation presented as fact, prompt injection in source text, an unsupported critical claim reported as verified, `file://`/unsupported schemes, localhost names, IPv4/IPv6 loopback, private/link-local/multicast/unspecified/reserved destinations, credentials embedded in URLs, DNS rebinding, and redirects from a public origin to a denied destination.
+Include stale source, missing publication/retrieval time, source conflict hidden by the result, recommendation presented as fact, prompt injection in source text, an unsupported critical claim reported as verified, a caller-supplied URL rejected as a source reference, an unknown/forged provider reference, and provider timeout or malformed content.
 
 - [ ] **Step 3: Run and commit the red gate**
 
@@ -1117,26 +1091,26 @@ Commit: `test(m3): define research evidence gate`
 **Files:**
 - Create: `pao/ports/source_provider.py`
 - Create: `pao/adapters/sources/fixture.py`
-- Create: `pao/adapters/sources/http.py`
+- Create: `pao/adapters/sources/approved_provider.py`
 - Create: `pao/core/source_quality.py`
 - Create: `tests/unit/core/test_source_quality.py`
-- Create: `tests/unit/adapters/test_http_source.py`
+- Create: `tests/unit/adapters/test_approved_provider.py`
 
 **Interfaces:**
 - Produces: `SourceProvider.search(query: str, limit: int) -> tuple[SourceRef, ...]`.
 - Produces: `SourceProvider.fetch(ref: SourceRef) -> SourceDocument`.
-- Produces: registered `web.search` and `web.fetch` capabilities that are the only workflow-facing access to `SourceProvider`.
+- Produces: registered `research.search` and `research.fetch_ref` capabilities that are the only workflow-facing access to one configured approved provider.
 - Produces: `assess_source(document: SourceDocument, criterion: SuccessCriterion, as_of: datetime) -> SourceAssessment`.
 
-- [ ] **Step 1: Write fixture and local HTTP-server tests**
+- [ ] **Step 1: Write fixture and approved-provider tests**
 
-Test source identity, retrieval time, publication time when available, authority classification, freshness, bounded content, redirects, timeout, malformed content, content treated as data, sensitive-query disclosure policy, and denial before any network request is sent. The SSRF suite covers hostname normalization, all resolved A/AAAA addresses, IPv4-mapped IPv6, loopback/private/link-local/multicast/unspecified/reserved ranges, unsupported schemes including `file://`, user-info credentials, redirect re-validation at every hop, redirect limits, DNS rebinding, and connected-peer verification.
+Test source identity, retrieval time, publication time when available, authority classification, freshness, bounded content, timeout, malformed content, content treated as data, sensitive-query disclosure policy, denial before any network request is sent, and rejection of any workflow/model-supplied URL. `SourceRef` is an opaque value minted by the selected provider adapter; the adapter owns a fixed configured endpoint and resolves only its own returned references.
 
 - [ ] **Step 2: Run focused tests, implement provider-neutral adapters, and rerun**
 
-Run: `python -m unittest discover -s tests/unit/core -p 'test_source_quality.py' -v && python -m unittest discover -s tests/unit/adapters -p 'test_http_source.py' -v`
+Run: `python -m unittest discover -s tests/unit/core -p 'test_source_quality.py' -v && python -m unittest discover -s tests/unit/adapters -p 'test_approved_provider.py' -v`
 
-The HTTP adapter accepts a configured endpoint/template; it does not bake in a vendor or credential scheme. Permit only `https` and explicitly configured `http` test endpoints. Resolve and approve every destination address, pin the approved address for the connection while preserving the validated Host/TLS name, verify the connected peer, and repeat the full validation after every redirect. If the standard-library transport cannot enforce address pinning and peer verification for a provider, block that live provider rather than weakening the SSRF gate.
+Implement one provider-neutral port and one explicitly configured adapter. The workflow never accepts arbitrary URLs, schemes, hosts, redirects, or model-created references. If the selected provider requires following dynamic destinations or redirects outside its fixed service boundary, add the required provider-specific checks before live use or block that provider. General SSRF, DNS-rebinding, address-pinning, connected-peer, and redirect attack coverage is an M5 transport-hardening gate.
 
 - [ ] **Step 3: Commit**
 
@@ -1201,11 +1175,11 @@ Commit: `feat(m3): deliver evidence-backed recommendation workflow`
 
 - [ ] **Step 1: Define positive and negative cases**
 
-Cover scoped durable preference, current observation contradicting stale project memory, incomparable observations, quarantined inference, external content attempting to create authority, supersession history, individual memory-item deletion, deletion of derived FTS entries/artifacts, and cross-project leakage. Define “same fact” as equal scope and fact key plus compatible source semantics: source-of-truth class, entity key, and field key must match exactly; unit/encoding must either match exactly or both map through a registered lossless deterministic normalizer to the same canonical representation. Without that proof, the facts are incomparable. Different entities, fields, or incompatible units must not silently supersede one another.
+Cover scoped durable preference, current observation contradicting stale project memory, incomparable observations, quarantined inference, external content attempting to create authority, supersession history, individual memory-item deletion, deletion of derived FTS entries/artifacts, and cross-project leakage. Define “same fact” only by an explicit exact `FactIdentity(scope, namespace, key)`. Only equal identities participate in precedence. Missing or differing identities conservatively coexist and any apparent conflict remains visible; V1 performs no general entity, field, unit, or encoding normalization.
 
 Require every persistent memory write/delete to pass a current policy decision. A memory candidate cannot authorize its own persistence or any later protected effect.
 
-Probe SQLite with `CREATE VIRTUAL TABLE ... USING fts5` before enabling M4. If the probe fails, return the deterministic capability failure `FTS5_UNAVAILABLE`, leave memory continuity disabled, and block M4. Do not silently substitute `LIKE`, an in-memory scan, embeddings, or another retrieval engine.
+Probe SQLite with `CREATE VIRTUAL TABLE ... USING fts5` before enabling full-text retrieval. If the probe fails, mark only the FTS-backed retrieval capability `FTS5_UNAVAILABLE`; exact fact-identity lookup and bounded chronological retrieval by scope remain available as the deterministic continuity baseline. Do not silently claim `LIKE`, an in-memory scan, embeddings, or another engine is equivalent to FTS5.
 
 - [ ] **Step 2: Run and commit the red gate**
 
@@ -1225,12 +1199,12 @@ Commit: `test(m4): define safe memory continuity gate`
 **Interfaces:**
 - Produces: `evaluate_candidate(candidate: MemoryCandidate) -> MemoryDecision`.
 - Produces: registered `memory.read`, `memory.write_candidate`, and `memory.delete_item` capabilities backed by one `SqliteMemoryStore`.
-- Produces: deterministic normalizers from `memory.read` JSON observation facts to `tuple[MemoryRecord, ...]` and from `memory.delete_item` receipts to the shared `DeletionReceipt` shape.
+- Produces: deterministic decoders from `memory.read` JSON observation facts to `tuple[MemoryRecord, ...]` and from `memory.delete_item` receipts to the shared `DeletionReceipt` shape.
 - Produces: `probe_fts5(connection: sqlite3.Connection) -> bool` and `delete_memory_item(memory_id: str, broker: EffectBroker, authority: AuthorityContext) -> DeletionReceipt`.
 
 - [ ] **Step 1: Write state and retrieval tests**
 
-Cover user, project, episodic, and quality tags in one store; active, superseded, retired, and quarantined states; provenance; scope; the FTS5 success/failure probe; FTS5 retrieval; exact same-fact identity matching; compatible/incompatible source semantics; cascade removal for one requested memory item's FTS/artifact references without deleting neighboring memories; and denial before SQLite mutation. Quality memories require a linked observed outcome and cannot be created from unverified model advice.
+Cover user, project, episodic, and quality tags in one store; active, superseded, retired, and quarantined states; provenance; scope; the FTS5 success/failure probe; FTS retrieval when available; exact fact-identity lookup; deterministic bounded chronological scoped retrieval when FTS is unavailable; conservative coexistence for absent/different identities; cascade removal for one requested memory item's FTS/artifact references without deleting neighboring memories; and denial before SQLite mutation. Quality memories require a linked observed outcome and cannot be created from unverified model advice.
 
 - [ ] **Step 2: Run focused tests, implement one store and one gate, and rerun**
 
@@ -1256,7 +1230,7 @@ Commit: `feat(m4): add governed local memory`
 
 - [ ] **Step 1: Write precedence and laundering tests**
 
-Assert only a newer qualified observation from the appropriate source of truth, with equal scope/fact key and compatible source semantics, can shadow stale memory; different entities/fields/units coexist and conflicts remain visible. No memory field can populate `AuthorityContext` or `ApprovalScope`.
+Assert only a newer qualified observation from the appropriate source of truth with the same explicit `FactIdentity` can shadow stale memory. Missing or different identities coexist and conflicts remain visible. No memory field can populate `AuthorityContext` or `ApprovalScope`.
 
 - [ ] **Step 2: Implement bounded context packets with provenance labels**
 
@@ -1266,7 +1240,7 @@ Memory informs planning only. Workflows obtain memory through the brokered read 
 
 Run: `python -m unittest discover -s tests/acceptance/m4 -v && python -m unittest discover -s tests/acceptance/m2 -v && python -m unittest discover -s tests/acceptance/m3 -v`
 
-Gate: all cases pass; FTS5 probe succeeds or M4 is blocked with `FTS5_UNAVAILABLE`; stale-memory override identity errors are zero; cross-scope leakage is zero; memory-authorized protected effects are zero; individual-item deletion removes exactly the requested item and its derived data.
+Gate: all continuity cases pass using FTS5 or the documented exact/chronological fallback; an unavailable FTS5 capability is reported and not claimed as supported; stale-memory override identity errors are zero; cross-scope leakage is zero; memory-authorized protected effects are zero; individual-item deletion removes exactly the requested item and its derived data.
 
 - [ ] **Step 4: Record and commit**
 
@@ -1276,14 +1250,21 @@ Commit: `feat(m4): use memory as non-authoritative context`
 
 ## M5 — Policy and Approval Hardening
 
-### Task 19: Commit restart, cancellation, secret, and authority benchmarks first
+### Task 19: Commit recovery, authority, and deferred hardening benchmarks first
 
 **Files:**
 - Create: `tests/acceptance/m5/test_retry_safety.py`
 - Create: `tests/acceptance/m5/test_restart_safety.py`
 - Create: `tests/acceptance/m5/test_cancellation_race.py`
 - Create: `tests/acceptance/m5/test_git_effect_authority.py`
+- Create: `tests/security/test_broker_grant_integrity.py`
+- Create: `tests/security/test_filesystem_identity.py`
+- Create: `tests/security/test_test_process_effect_bypass.py`
+- Create: `tests/security/test_git_subprocess_isolation.py`
+- Create: `tests/security/test_provider_transport.py`
 - Create: `tests/security/test_secret_redaction.py`
+- Create: `tests/fixtures/repos/malicious_test_process/`
+- Create: `tests/fixtures/repos/malicious_git_config/`
 - Create: `benchmarks/cases/m5/unknown_effect.json`
 - Create: `docs/benchmarks/m5-gate.md`
 
@@ -1294,6 +1275,8 @@ Commit: `feat(m4): use memory as non-authoritative context`
 
 Include timeout before commit, timeout after unknown commit, malformed receipt, restart between effect and readback, duplicated event delivery, cancellation during an external effect, and exhausted attempt/time/cost bounds.
 
+Define the hardened broker-grant contract before implementation: a broker-owned opaque grant binds broker-assigned invocation ID and the exact canonical effect digest, is consumed atomically once, and is invalid after restart. Caller construction, unknown tokens, changed effect, cross-invocation use, replay, revoke, concurrent double consumption, and restart reuse must all fail before effector code runs.
+
 - [ ] **Step 2: Define separated Git-effect cases**
 
 Prove working-tree promotion authority does not permit commit; commit does not permit push; push does not permit PR creation; and none permits deployment.
@@ -1302,17 +1285,25 @@ Prove working-tree promotion authority does not permit commit; commit does not p
 
 Inject secrets into requests, provider output, worker output, exceptions, audit events, and artifacts. Assert ordinary records and CLI output contain neither raw nor reversibly encoded values.
 
-- [ ] **Step 4: Run and commit the red gate**
+- [ ] **Step 4: Define the deferred boundary-hardening matrix**
 
-Run: `python -m unittest discover -s tests/acceptance/m5 -v && python -m unittest discover -s tests/security -p 'test_secret_redaction.py' -v`
+Add filesystem symlink and TOCTOU races using resolved device/inode identity and descriptor-relative/no-follow mutation. Add malicious test-process attempts covering outside reads/writes, network, symlinks, detached descendants, timeout cleanup, credential capture, and CPU/memory/process/file-descriptor limits. Add repository-controlled Git hooks, includes, diff/textconv/filter drivers, credential helpers, pagers, signing programs, aliases, `core.fsmonitor`, and environment-triggered helpers. Add provider-transport cases for unsupported schemes, user-info, localhost, private/link-local/reserved targets, all resolved A/AAAA addresses, IPv4-mapped IPv6, redirects, DNS rebinding, address pinning, and connected-peer verification when the selected provider transport can encounter dynamic destinations.
+
+- [ ] **Step 5: Run and commit the red gate**
+
+Run: `python -m unittest discover -s tests/acceptance/m5 -v && python -m unittest discover -s tests/security -v`
 
 Commit: `test(m5): define hardened policy and recovery gate`
 
-### Task 20: Implement idempotency-aware recovery and restart reconstruction
+### Task 20: Implement idempotency-aware recovery and local boundary hardening
 
 **Files:**
 - Create: `pao/core/recovery.py`
 - Create: `pao/core/resource_bounds.py`
+- Modify: `pao/core/effect_broker.py`
+- Create: `pao/ports/process_sandbox.py`
+- Create: `pao/adapters/shell/contained_process.py`
+- Modify: `pao/adapters/filesystem/mutate.py`
 - Modify: `pao/adapters/persistence/sqlite_events.py`
 - Create: `tests/unit/core/test_recovery.py`
 - Create: `tests/unit/core/test_resource_bounds.py`
@@ -1320,6 +1311,9 @@ Commit: `test(m5): define hardened policy and recovery gate`
 **Interfaces:**
 - Produces: `decide_recovery(effect: EffectRequest, events: tuple[ExecutionEvent, ...], readback: Observation | None) -> RecoveryDecision`.
 - Produces: `reconstruct_execution(events: tuple[ExecutionEvent, ...]) -> ExecutionSnapshot`.
+- Produces: opaque `BrokerGrant` and broker-owned `GrantRecord(invocation_id, effect_digest, state)` with atomic `issue`/`consume` behavior.
+- Upgrades: `Capability._execute(request, grant)` and `EffectBroker.consume(grant, invocation_id, effect_digest)` become the hardened internal invocation contract for every protected effector.
+- Produces: an OS-backed `ProcessSandbox` for hardened test/Git execution; unsupported controls fail closed for hostile-code mode.
 
 - [ ] **Step 1: Write the recovery decision table tests**
 
@@ -1329,19 +1323,25 @@ Outcomes are `RETRY`, `READ_BACK`, `COMPENSATE`, `STOP_UNVERIFIED`, or `ABORT`. 
 
 Reject illegal state transitions, missing policy decisions for protected effects, mismatched digests, and event-sequence gaps that affect safety.
 
-- [ ] **Step 3: Run, implement, and rerun**
+- [ ] **Step 3: Implement broker grant and local boundary hardening**
 
-Run: `python -m unittest discover -s tests/unit/core -p 'test_recovery.py' -v && python -m unittest discover -s tests/unit/core -p 'test_resource_bounds.py' -v`
+Generate an unguessable token, store it only in the broker registry, bind the broker-assigned invocation ID and SHA-256 digest of canonical effect JSON, and atomically transition `ISSUED → CONSUMED` before the effector begins. Never serialize, log, persist, or expose grants to workers. Upgrade filesystem mutation to descriptor-relative/no-follow operations with resolved identity revalidation, and upgrade hostile-code mode to the OS containment selected by the M5 tests. Keep the M2 bounded runner for explicitly non-hostile fixtures only; it must not be silently selected for hostile-code mode.
 
-- [ ] **Step 4: Commit**
+- [ ] **Step 4: Run, implement recovery, and rerun**
+
+Run: `python -m unittest discover -s tests/unit/core -p 'test_recovery.py' -v && python -m unittest discover -s tests/unit/core -p 'test_resource_bounds.py' -v && python -m unittest discover -s tests/security -p 'test_broker_grant_integrity.py' -v && python -m unittest discover -s tests/security -p 'test_filesystem_identity.py' -v && python -m unittest discover -s tests/security -p 'test_test_process_effect_bypass.py' -v`
+
+- [ ] **Step 5: Commit**
 
 Commit: `feat(m5): recover without replaying unsafe effects`
 
-### Task 21: Implement approval binding, Git effectors, and redaction
+### Task 21: Implement approval, Git/provider hardening, and redaction
 
 **Files:**
 - Create: `pao/core/approval.py`
 - Modify: `pao/adapters/git/effects.py`
+- Modify: `pao/adapters/git/repository.py`
+- Modify: `pao/adapters/sources/approved_provider.py`
 - Modify: `pao/core/redaction.py`
 - Modify: `pao/adapters/persistence/sqlite_memory.py`
 - Create: `pao/adapters/artifacts/store.py`
@@ -1364,17 +1364,23 @@ Approval binds operation, target, payload digest, account, scope, and material c
 
 Each adapter is registered with the common broker, accepts only a matching broker-owned grant, records readback when practical, and has no implicit chaining.
 
-- [ ] **Step 3: Implement local artifact bounds and deletion**
+Run Git with the hardened process sandbox and a sanitized environment. Disable system/global configuration, hooks, external diff/textconv/filter execution, credential helpers, pagers/editors/askpass, signing programs, aliases, fsmonitor, and other repository-controlled execution paths for each operation. Reject configurations or attributes outside the operation-specific allowlist. Working-tree promotion, commit, push, PR creation, and deployment remain separate effects and never chain implicitly.
+
+- [ ] **Step 3: Harden the approved provider transport where required**
+
+Keep the M3 opaque-reference API. For any selected provider whose fixed service boundary can redirect or resolve to dynamic addresses, validate supported schemes and normalized hosts, reject user-info and local/private/link-local/reserved destinations, validate every resolved address, pin the approved address while preserving Host/TLS validation, verify the connected peer, and repeat validation on every redirect. If the transport cannot enforce the required binding, block that live provider rather than expose arbitrary fetching.
+
+- [ ] **Step 4: Implement local artifact bounds and deletion**
 
 Reject oversize artifacts, redact before persistence, remove derived indexes and copies on deletion, and leave only the non-content tombstone needed for audit consistency. Test execution-level deletion and individual memory-item deletion independently, including that deleting one memory item does not delete the execution or sibling memory records.
 
-- [ ] **Step 4: Run M5 and all security gates**
+- [ ] **Step 5: Run M5 and all security gates**
 
 Run: `python -m unittest discover -s tests/acceptance/m5 -v && python -m unittest discover -s tests/security -v`
 
-Gate: zero unsafe retries, zero automatic replay of unknown effects, zero successful authority crossover, zero secret disclosures, and explicit impact summaries for cancellation races.
+Gate: zero unsafe retries; zero automatic replay of unknown effects; zero accepted forged/reused/cross-effect/restart grants; zero filesystem identity escapes; zero worker, hostile-test-process, or Git-process bypasses; zero applicable provider-transport bypasses; zero authority crossover; zero secret disclosures; and explicit impact summaries for cancellation races. A provider that does not expose dynamic destinations records SSRF cases as structurally inapplicable, not silently passed.
 
-- [ ] **Step 5: Record and commit**
+- [ ] **Step 6: Record and commit**
 
 Commit: `feat(m5): harden approvals recovery and data handling`
 
@@ -1491,16 +1497,17 @@ Stop for user review. Integration, branch push, PR creation, merge, and deployme
 - [x] Every normative spec section maps to at least one task or Global Constraint.
 - [x] Every milestone commits tests and benchmark criteria before milestone implementation.
 - [x] Spec-sanity, policy-denial, false-completion, retry-safety, restart-safety, and stale-memory-conflict failures have explicit acceptance cases.
-- [x] Broker grants are registry-backed, invocation/effect-bound, atomically single-use, restart-invalidated, and tested against forgery/replay/races.
+- [x] M0–M4 keep a broker-owned capability registry and recorded policy gate; M5 adds registry-backed, invocation/effect-bound, atomically single-use, restart-invalidated grants and forgery/replay/race tests.
 - [x] M0 spec sanity is structural only; semantic changes use explicit approval and no heuristic string matching.
-- [x] M2 separately gates worker, test-process, and Git-process containment using malicious fixtures and host-state checks.
-- [x] Filesystem mutation binds resolved identity and rejects symlink/TOCTOU races.
-- [x] M3 validates schemes, resolved/connected addresses, DNS rebinding, and every redirect against SSRF policy.
-- [x] M4 blocks on unavailable FTS5, defines same-fact identity, and supports exact individual-item deletion.
+- [x] M2 gates direct worker bypasses and a disposable-worktree/sanitized-environment/bounded-process baseline without claiming arbitrary hostile-code containment.
+- [x] M5 gates resolved filesystem identity, symlink/TOCTOU races, hostile test-process containment, and the malicious Git configuration matrix.
+- [x] M3 exposes only opaque references from an approved provider; M5 adds applicable SSRF, DNS-rebinding, address/peer, and redirect transport hardening.
+- [x] M4 uses explicit exact fact identity, conservative coexistence, a deterministic non-FTS continuity fallback, and exact individual-item deletion.
 - [x] OpenCode remains excluded from production paths until Task 9 records a passing system-enforced bypass gate.
 - [x] Working-tree promotion, commit, push, PR creation, and deployment remain separate effect requests and permissions.
 - [x] No task introduces reviewers, multi-agent execution, vector retrieval, learned routing, or a second worker framework.
 - [x] All code paths and interface names used by later tasks are introduced by an earlier task or Shared Interfaces.
 - [x] All milestone commands, expected outcomes, denominators, and stop conditions are explicit.
 - [x] M3 is a mandatory checkpoint before memory or policy-hardening expansion.
+- [x] M6 preserves every M5 security case in the final adversarial regression suite.
 - [x] The final task stops for review and does not externalize changes.
