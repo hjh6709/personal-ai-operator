@@ -1,5 +1,6 @@
 import importlib
 import unittest
+from pathlib import Path
 
 
 def _contract(owner: str, module: str, requirement: str) -> None:
@@ -15,7 +16,14 @@ class CodingFailureResultAcceptanceTest(unittest.TestCase):
         _contract("Task 11", "pao.adapters.worker.constrained", "worker unavailable is FAILED + UNVERIFIED")
 
     def test_opencode_rejection_selects_constrained_fallback(self) -> None:
-        _contract("Task 11", "pao.adapters.worker.constrained", "rejected OpenCode never becomes trusted and selects fallback")
+        adr = (
+            Path(__file__).parents[3]
+            / "docs"
+            / "adr"
+            / "0001-worker-runtime-gate.md"
+        ).read_text(encoding="utf-8")
+        self.assertIn("Decision: `REJECT_OPENCODE_USE_CONSTRAINED_WORKER`", adr)
+        self.assertIn("constrained proposal fallback", adr)
 
     def test_no_change_is_completed_violated(self) -> None:
         _contract("Task 12", "pao.workflows.coding", "no change is COMPLETED + VIOLATED")

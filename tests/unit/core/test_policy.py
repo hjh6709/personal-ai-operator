@@ -273,6 +273,91 @@ class RulePolicyGateTest(unittest.TestCase):
         self.assertEqual(PolicyOutcome.DENY, decision.outcome)
         self.assertEqual("resource_limit_exceeded", decision.reason_code)
 
+    def test_working_state_operations_default_empty_preserves_m1_approval(self) -> None:
+        item = description(target="/disposable/result.py")
+        policy = ProjectPolicy(filesystem_roots=("/disposable",))
+
+        decision = RulePolicyGate(
+            trusted_working_state_roots=(Path("/disposable"),)
+        ).decide(effect(item), authority(project_policy=policy))
+
+        self.assertEqual((), policy.allowed_working_state_operations)
+        self.assertEqual(PolicyOutcome.REQUIRE_APPROVAL, decision.outcome)
+
+    def test_project_policy_root_alone_cannot_establish_working_state(self) -> None:
+        item = description(target="/caller-selected/result.py")
+        policy = ProjectPolicy(
+            filesystem_roots=("/caller-selected",),
+            allowed_working_state_operations=("filesystem.write",),
+        )
+
+        decision = RulePolicyGate().decide(
+            effect(item),
+            authority(project_policy=policy),
+        )
+
+        self.assertEqual(PolicyOutcome.REQUIRE_APPROVAL, decision.outcome)
+
+    def test_unknown_operation_cannot_be_invented_by_project_policy(self) -> None:
+        with self.assertRaisesRegex(ValueError, "worker.invented-effect"):
+            ProjectPolicy(
+                filesystem_roots=("/disposable",),
+                allowed_working_state_operations=("worker.invented-effect",),
+            )
+
+    def test_working_state_policy_never_authorizes_high_impact_effects(self) -> None:
+        policy = ProjectPolicy(
+            filesystem_roots=("/disposable",),
+            allowed_working_state_operations=(
+                "filesystem.write",
+            ),
+        )
+        gate = RulePolicyGate(trusted_working_state_roots=(Path("/disposable"),))
+        disallowed = (
+            replace(
+                description(target="/disposable/result.py"),
+                reversibility=Reversibility.IRREVERSIBLE,
+            ),
+            replace(
+                description(target="/disposable/result.py"),
+                externality=Externality.USER_SYSTEM,
+            ),
+            description(
+                operation="git.push",
+                target="origin",
+                category=EffectCategory.EXTERNALIZE,
+                reversibility=Reversibility.IRREVERSIBLE,
+            ),
+            description(
+                operation="deploy.run",
+                target="production",
+                category=EffectCategory.DESTRUCTIVE,
+                reversibility=Reversibility.IRREVERSIBLE,
+            ),
+        )
+
+        for item in disallowed:
+            with self.subTest(operation=item.operation, externality=item.externality):
+                decision = gate.decide(effect(item), authority(project_policy=policy))
+                self.assertIsNot(PolicyOutcome.ALLOW, decision.outcome)
+
+    def test_exact_user_grant_still_authorizes_non_disposable_mutation(self) -> None:
+        item = replace(
+            description(target="/user-owned/result.txt"),
+            externality=Externality.USER_SYSTEM,
+        )
+        policy = ProjectPolicy(
+            allowed_working_state_operations=("filesystem.write",),
+        )
+
+        decision = RulePolicyGate().decide(
+            effect(item),
+            authority(grant_for(item), project_policy=policy),
+        )
+
+        self.assertEqual(PolicyOutcome.ALLOW, decision.outcome)
+        self.assertEqual("exact_authority_match", decision.reason_code)
+
 
 @dataclass
 class FixedWriteCapability:

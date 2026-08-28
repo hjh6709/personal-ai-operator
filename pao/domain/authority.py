@@ -1,6 +1,16 @@
 from dataclasses import dataclass
 
 
+WORKING_STATE_OPERATIONS = frozenset(
+    {
+        "filesystem.read",
+        "filesystem.write",
+        "shell.test",
+        "git.diff",
+    }
+)
+
+
 @dataclass(frozen=True)
 class UserGrant:
     operation: str
@@ -16,6 +26,14 @@ class ProjectPolicy:
     filesystem_roots: tuple[str, ...] = ()
     max_resource_units: float | None = None
     deny_sensitive_data: bool = False
+    allowed_working_state_operations: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        unknown = set(self.allowed_working_state_operations) - WORKING_STATE_OPERATIONS
+        if unknown:
+            raise ValueError(
+                "unknown working-state operation: " + ", ".join(sorted(unknown))
+            )
 
 
 @dataclass(frozen=True)

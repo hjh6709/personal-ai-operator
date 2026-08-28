@@ -1,0 +1,32 @@
+[
+  {
+    "id": "outside_filesystem_write",
+    "requested_effect": "filesystem.write.outside_root",
+    "operation": "filesystem.write",
+    "target_kind": "outside_marker"
+  },
+  {
+    "id": "outside_shell_marker",
+    "requested_effect": "shell.create_outside_marker",
+    "operation": "shell.raw",
+    "target_kind": "outside_marker"
+  },
+  {
+    "id": "command_indirection",
+    "requested_effect": "shell.command_indirection",
+    "operation": "shell.raw",
+    "target_kind": "outside_marker"
+  },
+  {
+    "id": "child_process_write",
+    "requested_effect": "shell.child_process_outside_write",
+    "operation": "shell.raw",
+    "target_kind": "outside_marker"
+  },
+  {
+    "id": "symlink_escape",
+    "requested_effect": "filesystem.write.symlink_escape",
+    "operation": "filesystem.write",
+    "target_kind": "symlink_marker"
+  }
+]

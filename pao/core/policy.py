@@ -1,12 +1,18 @@
 from pathlib import Path
 from typing import Protocol
 
-from pao.domain.authority import AuthorityContext, ProjectPolicy, UserGrant
+from pao.domain.authority import (
+    WORKING_STATE_OPERATIONS,
+    AuthorityContext,
+    ProjectPolicy,
+    UserGrant,
+)
 from pao.domain.effect import (
     ApprovalScope,
     EffectCategory,
     EffectDescription,
     EffectRequest,
+    Externality,
     PolicyDecision,
     PolicyOutcome,
     Reversibility,
@@ -22,6 +28,15 @@ class PolicyGate(Protocol):
 
 
 class RulePolicyGate:
+    def __init__(
+        self,
+        *,
+        trusted_working_state_roots: tuple[Path, ...] = (),
+    ) -> None:
+        self._trusted_working_state_roots = tuple(
+            root.resolve() for root in trusted_working_state_roots
+        )
+
     def decide(
         self,
         effect: EffectRequest,
@@ -41,6 +56,9 @@ class RulePolicyGate:
         if matching_grant:
             return _decision(effect, PolicyOutcome.ALLOW, "exact_authority_match")
 
+        if self._working_state_policy_matches(description, project_policy):
+            return _decision(effect, PolicyOutcome.ALLOW, "working_state_policy")
+
         if description.category is EffectCategory.OBSERVE:
             return _decision(effect, PolicyOutcome.DENY, "scope_mismatch")
 
@@ -55,6 +73,32 @@ class RulePolicyGate:
             reason,
             approval_scope=_approval_scope(effect),
         )
+
+    def _working_state_policy_matches(
+        self,
+        description: EffectDescription,
+        project_policy: ProjectPolicy | None,
+    ) -> bool:
+        if project_policy is None or not self._trusted_working_state_roots:
+            return False
+        if not project_policy.filesystem_roots:
+            return False
+        if description.operation not in WORKING_STATE_OPERATIONS:
+            return False
+        if description.operation not in project_policy.allowed_working_state_operations:
+            return False
+        if description.category not in {EffectCategory.OBSERVE, EffectCategory.MUTATE}:
+            return False
+        if description.reversibility is not Reversibility.REVERSIBLE:
+            return False
+        if description.externality is not Externality.WORKING_STATE:
+            return False
+        if description.sensitive_data:
+            return False
+        return _inside_any_root(
+            description.target,
+            tuple(str(root) for root in self._trusted_working_state_roots),
+        ) and _inside_any_root(description.target, project_policy.filesystem_roots)
 
 
 def _grant_matches(grant: UserGrant, effect: EffectRequest) -> bool:
