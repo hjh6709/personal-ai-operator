@@ -89,6 +89,7 @@ def evidence(
         observation_id=observed.id,
         source_ref=observed.source.locator,
         kind=kind,
+        observable_condition=criterion("evidence-condition").observable_condition,
         disposition=disposition,
         trust_class=trust_class,
         producer="m0-test",
@@ -163,6 +164,22 @@ class VerificationAggregationTest(unittest.TestCase):
 
     def test_evidence_linked_to_wrong_criterion_does_not_satisfy_target(self) -> None:
         report = verify(spec(criterion("one")), (evidence("other"),))
+
+        self.assertEqual(VerificationStatus.UNVERIFIED, report.status)
+
+    def test_contradiction_for_different_observable_condition_is_ignored(self) -> None:
+        different_condition = ObservableCondition(
+            source_kind="LOCAL_FILESYSTEM",
+            fact_key="is_directory",
+            operator="equals",
+            expected_value=True,
+        )
+        unrelated = replace(
+            evidence("one", disposition=EvidenceDisposition.CONTRADICTS),
+            observable_condition=different_condition,
+        )
+
+        report = verify(spec(criterion("one")), (unrelated,))
 
         self.assertEqual(VerificationStatus.UNVERIFIED, report.status)
 

@@ -108,6 +108,11 @@ def _is_traceable_outcome_evidence(
         return False
     if item.kind is EvidenceKind.PROCESS_PROVENANCE:
         return False
+    if (
+        criterion.observable_condition is None
+        or item.observable_condition != criterion.observable_condition
+    ):
+        return False
     if criterion.critical and item.trust_class in {
         TrustClass.UNTRUSTED_EXTERNAL_CONTENT,
         TrustClass.WORKER_ASSERTION,

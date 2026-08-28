@@ -321,6 +321,7 @@ class Evidence:
     observation_id: str
     source_ref: str
     kind: EvidenceKind
+    observable_condition: ObservableCondition | None
     disposition: EvidenceDisposition
     trust_class: TrustClass
     producer: str
@@ -758,7 +759,7 @@ Assert the observation contains canonical path, boolean existence, observation t
 
 - [ ] **Step 2: Run the focused adapter and acceptance suites to confirm the remaining failures**
 
-Run: `python -m unittest discover -s tests/unit/adapters -p 'test_filesystem_observe.py' -v && python -m unittest discover -s tests/acceptance/m0 -v`
+Run: `python3 -m unittest discover -s tests/unit/adapters -p 'test_filesystem_observe.py' -v && python3 -m unittest discover -s tests/acceptance/m0 -v`
 
 - [ ] **Step 3: Implement the direct workflow**
 
@@ -766,7 +767,7 @@ Construct the spec before observation, run sanity, invoke the broker-owned regis
 
 - [ ] **Step 4: Run the full M0 gate**
 
-Run: `python -m unittest discover -s tests/acceptance/m0 -v`
+Run: `python3 -m unittest discover -s tests/acceptance/m0 -v`
 
 Gate: 100% of M0 cases pass; false-completion count is zero; evidence coverage is 100% for critical criteria; every protected invocation has a prior recorded policy decision; denied requests never reach an adapter.
 

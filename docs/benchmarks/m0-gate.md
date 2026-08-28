@@ -44,3 +44,26 @@ On 2026-08-27, the canonical command under Python 3.14.6 produced the intended r
 - Result: `FAILED (errors=6)`.
 
 This is the expected Task 1 failure. Milestone commands use the available `python3` executable and do not require a `python` alias.
+
+## Recorded M0 gate — Task 4
+
+On 2026-08-28, the completed deterministic vertical slice passed the canonical M0 gate under Python 3.14.6:
+
+- Acceptance checks: 21/21 passed; all test methods executed with no import failures or skips.
+- Eligible execution cases: 5/5 passed.
+- False completions: 0/5.
+- Critical evidence coverage: 1/1 for the verified positive case; the evidence is linked to criterion `file-exists` and its exact observable condition.
+- Policy-decision coverage: 3/3 protected invocations in the eligible execution cases received a policy decision before adapter execution. The two false-completion cases perform no protected invocation.
+- Denied adapter invocations: 0.
+- Structural sanity cases: 7/7 passed.
+- Ambiguity decision-table cases: 6/6 passed.
+
+Focused and regression results:
+
+- Condition/evidence bridge: 8/8 passed.
+- Filesystem observation adapter: 3/3 passed.
+- CLI result surface: 2/2 passed.
+- Core unit regression: 71/71 passed.
+- Adapter unit regression: 3/3 passed.
+
+The M0 milestone gate passes. Broker grant hardening, mutation, persistence, workers, and later-milestone adapters remain unimplemented by design.

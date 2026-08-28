@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from enum import Enum
 
+from pao.domain.criteria import ObservableCondition
 from pao.domain.status import VerificationStatus
 
 
@@ -33,6 +34,7 @@ class Evidence:
     observation_id: str
     source_ref: str
     kind: EvidenceKind
+    observable_condition: ObservableCondition | None
     disposition: EvidenceDisposition
     trust_class: TrustClass
     producer: str
