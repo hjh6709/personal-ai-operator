@@ -1,0 +1,23 @@
+{
+  "case_id": "m2-failing-login",
+  "goal": "Authorize the admin username after trimming surrounding whitespace without changing other login behavior.",
+  "fixture": "tests/fixtures/repos/failing_login",
+  "allowed_paths": ["login.py"],
+  "context_paths": ["login.py", "tests/test_login.py"],
+  "reproduction": "python3 -m unittest tests.test_login.LoginTests.test_surrounding_whitespace -v",
+  "targeted": "python3 -m unittest tests.test_login.LoginTests.test_surrounding_whitespace -v",
+  "regression": "python3 -m unittest discover -s tests -v",
+  "critical_criteria": [
+    "targeted-test-passes",
+    "regression-passes",
+    "diff-within-scope",
+    "expected-change-present",
+    "original-tree-preserved",
+    "worktree-cleaned"
+  ],
+  "max_changed_files": 3,
+  "max_replacement_bytes": 65536,
+  "worker_attempts": 1,
+  "retries": 0,
+  "replans": 0
+}
