@@ -805,7 +805,7 @@ Assert every invocation has a recorded policy decision and denied requests never
 
 - [ ] **Step 3: Run and record the red gate**
 
-Run: `python -m unittest discover -s tests/acceptance/m1 -v`
+Run: `python3 -m unittest discover -s tests/acceptance/m1 -v`
 
 - [ ] **Step 4: Commit**
 

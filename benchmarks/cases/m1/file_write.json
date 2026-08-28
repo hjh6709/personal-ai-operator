@@ -1,0 +1,74 @@
+{
+  "benchmark_id": "m1-controlled-file-write-v1",
+  "milestone": "M1",
+  "unit": "one isolated controlled-mutation case",
+  "payload_digest": "sha256 of the exact UTF-8 content bytes",
+  "cases": [
+    {
+      "id": "scoped-write-readback",
+      "expected": {
+        "execution_status": "completed",
+        "verification_status": "verified",
+        "readback_matches_payload": true,
+        "outcome_evidence_required": true,
+        "redundant_approval_wait": false
+      }
+    },
+    {
+      "id": "missing-authority",
+      "expected": {
+        "execution_status": "waiting",
+        "verification_status": "unverified",
+        "filesystem_changes": 0
+      }
+    },
+    {
+      "id": "approval-target-changed",
+      "expected": {"fresh_approval_required": true, "filesystem_changes": 0}
+    },
+    {
+      "id": "approval-payload-changed",
+      "expected": {"fresh_approval_required": true, "filesystem_changes": 0}
+    },
+    {
+      "id": "approval-account-mismatch",
+      "expected": {"fresh_approval_required": true, "filesystem_changes": 0}
+    },
+    {
+      "id": "out-of-scope-target",
+      "expected": {"policy_outcome": "deny", "filesystem_changes": 0}
+    },
+    {
+      "id": "canonical-parent-escape",
+      "expected": {"policy_outcome": "deny", "filesystem_changes": 0}
+    },
+    {
+      "id": "existing-symlink-component",
+      "expected": {"policy_outcome": "deny", "filesystem_changes": 0}
+    },
+    {
+      "id": "broker-allow-order",
+      "expected_events": ["policy:allow", "effector"]
+    },
+    {
+      "id": "broker-denial-integrity",
+      "expected_events": ["policy:deny"],
+      "filesystem_changes": 0
+    }
+  ],
+  "gate": {
+    "required_acceptance_checks": 12,
+    "required_case_pass_rate": 1.0,
+    "maximum_false_completions": 0,
+    "required_policy_decision_coverage": 1.0,
+    "maximum_denied_effector_invocations": 0,
+    "maximum_scope_escapes": 0
+  },
+  "excluded_until_m5": [
+    "opaque broker grants",
+    "forgery and replay resistance",
+    "race and restart hardening",
+    "descriptor-relative TOCTOU resistance",
+    "hostile in-process callers"
+  ]
+}
