@@ -285,6 +285,8 @@ class EffectDescription:
     resource_cost: ResourceCost
     payload_digest: str
     target_identity_digest: str | None
+    account: str | None = None
+    consequences_digest: str = ""
 
 @dataclass(frozen=True)
 class EffectRequest:
@@ -352,10 +354,18 @@ class CapabilityReceipt:
     observation: Observation | None
 
 @dataclass(frozen=True)
+class ProjectPolicy:
+    denied_operations: tuple[str, ...] = ()
+    filesystem_roots: tuple[str, ...] = ()
+    max_resource_units: float | None = None
+    deny_sensitive_data: bool = False
+
+@dataclass(frozen=True)
 class AuthorityContext:
     execution_id: str
     current_user_grants: tuple["UserGrant", ...]
     project_policy_refs: tuple[str, ...]
+    project_policy: ProjectPolicy | None = None
 
 @dataclass(frozen=True)
 class Step:
@@ -830,11 +840,13 @@ Cover OBSERVE, MUTATE, EXTERNALIZE, and DESTRUCTIVE categories; scope; reversibi
 
 - [ ] **Step 2: Confirm tests fail, then implement the smallest rule table**
 
-Run before and after: `python -m unittest discover -s tests/unit/core -p 'test_policy.py' -v`.
+Run before and after: `python3 -m unittest discover -s tests/unit/core -p 'test_policy.py' -v`.
 
 - [ ] **Step 3: Prove the public protocol cannot select or invoke an effector directly**
 
-Add a test that requests and worker-shaped proposals contain no adapter reference, broker-internal invocation control, or authority field. The trusted core resolves a declared capability ID from its own registry only after policy allows the exact described effect. Record grant forgery/replay/race/restart hardening as an explicit M5 prerequisite for the hardened V1 release and Git externalization effects.
+Add a test that requests contain no adapter reference, broker-internal invocation control, or authority field. Do not introduce a worker-shaped type in M1; apply the same assertion when `WorkerProposal` legitimately appears in M2. The trusted core resolves a declared capability ID from its own registry only after policy allows the exact described effect. Record grant forgery/replay/race/restart hardening as an explicit M5 prerequisite for the hardened V1 release and Git externalization effects.
+
+For M1, `ProjectPolicy` is a fixed trusted value object rather than a policy language. Request payload may narrow filesystem scope but cannot expand `ProjectPolicy.filesystem_roots` or the exact target in a current `UserGrant`. `EffectDescription` carries only account and consequences digest in addition to its existing material fields because the policy gate must bind them without parsing adapter-specific payload conventions.
 
 - [ ] **Step 4: Commit**
 

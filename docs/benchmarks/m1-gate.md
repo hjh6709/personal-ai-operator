@@ -41,8 +41,10 @@ On 2026-08-28, Python 3.14.6 executed all 12 acceptance checks:
 
 This is the expected Task 5 red state.
 
-## Interface pressure retained for Task 6 review
+## Task 6 policy checkpoint
 
-- `EffectDescription` does not currently carry account or consequences fields. The contract places them in the structured request payload so exact approval-scope matching is testable without changing M0 types in Task 5. Task 6 must decide whether deterministic description construction is sufficient or whether the approved shared type requires a minimal extension.
-- The approved workflow signature has no separate trusted allowed-root argument. M1 therefore combines exact target authority with an `allowed_root` request constraint; changing that constraint cannot expand the exact target granted by current authority.
+- `EffectDescription` now carries `account` and `consequences_digest`. This is the minimal extension required for the policy gate to compare the same material fields repeatedly without parsing adapter-specific payload conventions. No Git, network, worker, or deployment fields were added.
+- Trusted filesystem scope comes from the exact target in current authority and optional fixed `ProjectPolicy.filesystem_roots`. Request `allowed_root` is not trusted by policy and cannot widen either boundary; Task 7 may enforce it only as an additional narrowing constraint.
 - No worker or `WorkerProposal` type exists in M1, and introducing one would violate the instruction not to pre-implement M2. Task 5 proves that the current public `CapabilityRequest` carries no effector, authority, or broker invocation control. The same assertion must be applied when a worker-shaped proposal is actually introduced.
+
+The Task 6 decision order is: invalid observation reversibility or trusted project hard denial → `DENY`; exact current grant matching operation, canonical target, payload digest, account, and consequences → `ALLOW`; missing observation scope → `DENY`; otherwise → `REQUIRE_APPROVAL` with the exact prepared scope. The focused policy suite passes 16/16 while the workflow-level Task 5 cases remain red until Task 7.

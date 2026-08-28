@@ -39,12 +39,17 @@ class EffectBroker:
         authority: AuthorityContext,
     ) -> CapabilityReceipt:
         capability = self._capabilities[capability_id]
+        if request.operation != capability_id:
+            raise ValueError("request operation must match the registered capability ID")
         self._invocation_sequence += 1
         invocation_id = f"{authority.execution_id}:{self._invocation_sequence}"
+        description = capability.describe_effect(request)
+        if description.operation != capability_id:
+            raise ValueError("capability description must match its registry ID")
         effect = EffectRequest(
             invocation_id=invocation_id,
             execution_id=authority.execution_id,
-            description=capability.describe_effect(request),
+            description=description,
         )
         decision = self._policy_gate.decide(effect, authority)
         self._decisions.append(decision)

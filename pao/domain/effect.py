@@ -56,6 +56,8 @@ class EffectDescription:
     resource_cost: ResourceCost
     payload_digest: str
     target_identity_digest: str | None
+    account: str | None = None
+    consequences_digest: str = ""
 
 
 @dataclass(frozen=True)
