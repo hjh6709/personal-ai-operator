@@ -54,6 +54,21 @@ class SqliteEventStore:
             raise ValueError("audit event contains prohibited raw or private content")
         try:
             with self._connection:
+                row = self._connection.execute(
+                    """
+                    SELECT MAX(sequence)
+                    FROM execution_events
+                    WHERE execution_id = ?
+                    """,
+                    (event.execution_id,),
+                ).fetchone()
+                last_sequence = row[0]
+                expected_sequence = 1 if last_sequence is None else last_sequence + 1
+                if event.sequence != expected_sequence:
+                    raise ValueError(
+                        "event sequence is not contiguous: "
+                        f"expected {expected_sequence}, got {event.sequence}"
+                    )
                 self._connection.execute(
                     """
                     INSERT INTO execution_events

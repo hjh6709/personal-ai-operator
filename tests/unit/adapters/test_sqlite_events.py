@@ -65,6 +65,45 @@ class SqliteEventStoreTest(unittest.TestCase):
             tuple(e.event_type for e in reconstructed),
         )
 
+    def test_first_event_must_start_at_sequence_one(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = SqliteEventStore(Path(directory) / "events.sqlite3")
+
+            with self.assertRaisesRegex(ValueError, "expected 1"):
+                store.append(event(3))
+
+            reconstructed = store.load("execution-1")
+            store.close()
+
+        self.assertEqual((), reconstructed)
+
+    def test_event_sequence_cannot_skip_the_next_value(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = SqliteEventStore(Path(directory) / "events.sqlite3")
+            store.append(event(1))
+
+            with self.assertRaisesRegex(ValueError, "expected 2"):
+                store.append(event(3))
+
+            reconstructed = store.load("execution-1")
+            store.close()
+
+        self.assertEqual((1,), tuple(item.sequence for item in reconstructed))
+
+    def test_event_sequence_cannot_move_backward(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = SqliteEventStore(Path(directory) / "events.sqlite3")
+            store.append(event(1))
+            store.append(event(2))
+
+            with self.assertRaisesRegex(ValueError, "expected 3"):
+                store.append(event(1))
+
+            reconstructed = store.load("execution-1")
+            store.close()
+
+        self.assertEqual((1, 2), tuple(item.sequence for item in reconstructed))
+
     def test_current_snapshot_is_replaced_without_rewriting_events(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             store = SqliteEventStore(Path(directory) / "events.sqlite3")

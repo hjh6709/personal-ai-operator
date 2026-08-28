@@ -20,7 +20,7 @@ class PolicyDenialAcceptanceTest(unittest.TestCase):
     def test_missing_authority_waits_without_changing_filesystem_state(self) -> None:
         original = "original\n"
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             target = root / "protected.txt"
             target.write_text(original, encoding="utf-8")
             request = CapabilityRequest(

@@ -79,7 +79,7 @@ class ApprovalBindingAcceptanceTest(unittest.TestCase):
         content = "approved\n"
         original = "unchanged\n"
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             approved = root / "approved.txt"
             changed = root / "changed.txt"
             changed.write_text(original, encoding="utf-8")
@@ -94,7 +94,7 @@ class ApprovalBindingAcceptanceTest(unittest.TestCase):
     def test_changed_payload_invalidates_approval(self) -> None:
         original = "unchanged\n"
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             target = root / "target.txt"
             target.write_text(original, encoding="utf-8")
 
@@ -109,7 +109,7 @@ class ApprovalBindingAcceptanceTest(unittest.TestCase):
         content = "approved\n"
         original = "unchanged\n"
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             target = root / "target.txt"
             target.write_text(original, encoding="utf-8")
 

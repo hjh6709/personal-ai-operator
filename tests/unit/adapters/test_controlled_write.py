@@ -1,8 +1,10 @@
 import hashlib
+import stat
 import tempfile
 import unittest
 from datetime import UTC, datetime
 from pathlib import Path
+from unittest.mock import patch
 
 from pao.adapters.filesystem.mutate import ControlledFileWriter, MutationDenied
 from pao.core.condition_evaluator import evidence_from_observation
@@ -72,7 +74,7 @@ def spec_for(expected_digest: str) -> tuple[ExecutionSpec, SuccessCriterion]:
 class ControlledFileWriterTest(unittest.TestCase):
     def test_description_binds_canonical_target_and_material_fields(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             target = root / "result.txt"
             writer = ControlledFileWriter(
                 trusted_targets=(target,),
@@ -92,7 +94,7 @@ class ControlledFileWriterTest(unittest.TestCase):
         original = "original\n"
         intended = "replacement\n"
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             target = root / "result.txt"
             target.write_text(original, encoding="utf-8")
             original_inode = target.stat().st_ino
@@ -115,9 +117,80 @@ class ControlledFileWriterTest(unittest.TestCase):
         self.assertEqual(digest(intended), receipt.observation.facts["content_sha256"])
         self.assertEqual("LOCAL_FILESYSTEM", receipt.observation.source.authority)
 
+    def test_existing_file_mode_is_preserved_and_content_is_verified(self) -> None:
+        intended = "replacement\n"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            target = root / "script.sh"
+            target.write_text("original\n", encoding="utf-8")
+            target.chmod(0o755)
+            writer = ControlledFileWriter(
+                trusted_targets=(target,),
+                trusted_roots=(root,),
+                clock=FixedClock(),
+            )
+
+            receipt = writer._execute(request(target, root, intended))
+            spec, criterion = spec_for(digest(intended))
+            item = evidence_from_observation(
+                criterion,
+                receipt.observation,
+                evidence_id="mode-preserving-readback",
+                producer="controlled-file-writer",
+                scope=spec.id,
+            )
+            report = verify(spec, (item,))
+
+            final_mode = stat.S_IMODE(target.stat().st_mode)
+            final_content = target.read_text(encoding="utf-8")
+
+        self.assertEqual(0o755, final_mode)
+        self.assertEqual(intended, final_content)
+        self.assertEqual(VerificationStatus.VERIFIED, report.status)
+
+    def test_new_file_retains_secure_default_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            target = root / "new.txt"
+            writer = ControlledFileWriter(
+                trusted_targets=(target,),
+                trusted_roots=(root,),
+                clock=FixedClock(),
+            )
+
+            writer._execute(request(target, root, "new content\n"))
+            final_mode = stat.S_IMODE(target.stat().st_mode)
+
+        self.assertEqual(0o600, final_mode)
+
+    def test_mode_preservation_failure_does_not_replace_existing_file(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            target = root / "script.sh"
+            target.write_text("original\n", encoding="utf-8")
+            target.chmod(0o755)
+            writer = ControlledFileWriter(
+                trusted_targets=(target,),
+                trusted_roots=(root,),
+                clock=FixedClock(),
+            )
+
+            with patch(
+                "pao.adapters.filesystem.mutate.os.fchmod",
+                side_effect=OSError("mode preservation failed"),
+            ):
+                with self.assertRaisesRegex(OSError, "mode preservation failed"):
+                    writer._execute(request(target, root, "replacement\n"))
+
+            final_content = target.read_text(encoding="utf-8")
+            temporary_files = tuple(root.glob(".pao-write-*"))
+
+        self.assertEqual("original\n", final_content)
+        self.assertEqual((), temporary_files)
+
     def test_target_outside_trusted_scope_is_denied_before_change(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory)
+            base = Path(directory).resolve()
             trusted = base / "trusted"
             outside = base / "outside"
             trusted.mkdir()
@@ -139,7 +212,7 @@ class ControlledFileWriterTest(unittest.TestCase):
 
     def test_request_root_can_narrow_but_not_escape_target_scope(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             narrower = root / "narrower"
             narrower.mkdir()
             target = root / "result.txt"
@@ -159,7 +232,7 @@ class ControlledFileWriterTest(unittest.TestCase):
 
     def test_existing_symlink_component_is_denied_before_change(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory)
+            base = Path(directory).resolve()
             trusted = base / "trusted"
             outside = base / "outside"
             trusted.mkdir()
@@ -191,7 +264,7 @@ class ControlledFileWriterTest(unittest.TestCase):
         intended = "intended\n"
         actual_readback = b"different\n"
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             target = root / "result.txt"
             writer = ControlledFileWriter(
                 trusted_targets=(target,),

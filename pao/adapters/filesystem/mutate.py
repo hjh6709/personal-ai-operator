@@ -1,5 +1,6 @@
 import hashlib
 import os
+import stat
 import tempfile
 from pathlib import Path
 from typing import Callable
@@ -32,9 +33,6 @@ class ControlledFileWriter:
         readback: Callable[[Path], bytes] | None = None,
     ) -> None:
         self._trusted_targets = tuple(path.resolve() for path in trusted_targets)
-        self._trusted_roots_raw = tuple(
-            _absolute_without_resolving(path) for path in trusted_roots
-        )
         self._trusted_roots = tuple(path.resolve() for path in trusted_roots)
         self._clock = clock
         self._readback = readback or (lambda path: path.read_bytes())
@@ -62,6 +60,11 @@ class ControlledFileWriter:
             request.target,
             request_root,
         )
+        existing_mode = (
+            stat.S_IMODE(canonical_target.stat().st_mode)
+            if canonical_target.exists()
+            else None
+        )
         descriptor, temporary_name = tempfile.mkstemp(
             dir=canonical_parent,
             prefix=".pao-write-",
@@ -69,6 +72,8 @@ class ControlledFileWriter:
         temporary_path = Path(temporary_name)
         try:
             with os.fdopen(descriptor, "wb") as temporary_file:
+                if existing_mode is not None:
+                    os.fchmod(temporary_file.fileno(), existing_mode)
                 temporary_file.write(content.encode("utf-8"))
                 temporary_file.flush()
                 os.fsync(temporary_file.fileno())
@@ -120,11 +125,7 @@ class ControlledFileWriter:
     ) -> tuple[Path, Path]:
         raw_target = _absolute_without_resolving(Path(target))
         raw_request_root = _absolute_without_resolving(request_root)
-        _reject_managed_symlink_components(
-            raw_target,
-            raw_request_root,
-            self._trusted_roots_raw,
-        )
+        _reject_existing_symlink_components(raw_target)
 
         canonical_target = raw_target.resolve()
         canonical_parent = raw_target.parent.resolve()
@@ -167,28 +168,10 @@ def _absolute_without_resolving(path: Path) -> Path:
     return path if path.is_absolute() else Path.cwd() / path
 
 
-def _reject_managed_symlink_components(
-    target: Path,
-    request_root: Path,
-    trusted_roots: tuple[Path, ...],
-) -> None:
-    candidate_roots = tuple(
-        root
-        for root in (request_root, *trusted_roots)
-        if target == root or target.is_relative_to(root)
-    )
-    if not candidate_roots:
-        return
-    inspection_root = max(candidate_roots, key=lambda root: len(root.parts))
-    if inspection_root.is_symlink():
-        raise MutationDenied(
-            f"denied: existing symlink component: {inspection_root}"
-        )
-    current = inspection_root
-    for component in target.relative_to(inspection_root).parts:
-        current /= component
-        if current.is_symlink():
-            raise MutationDenied(f"denied: existing symlink component: {current}")
+def _reject_existing_symlink_components(target: Path) -> None:
+    for component in reversed((target, *target.parents)):
+        if component.is_symlink():
+            raise MutationDenied(f"denied: existing symlink component: {component}")
 
 
 def _inside(path: Path, root: Path) -> bool:

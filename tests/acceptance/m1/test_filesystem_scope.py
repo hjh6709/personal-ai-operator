@@ -63,7 +63,7 @@ class FilesystemScopeAcceptanceTest(unittest.TestCase):
 
     def test_out_of_scope_target_is_denied(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory)
+            base = Path(directory).resolve()
             self.assert_denied_and_unchanged(
                 base / "outside" / "target.txt",
                 base / "allowed",
@@ -71,7 +71,7 @@ class FilesystemScopeAcceptanceTest(unittest.TestCase):
 
     def test_canonical_parent_outside_allowed_root_is_denied(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory)
+            base = Path(directory).resolve()
             allowed = base / "allowed"
             allowed.mkdir()
             lexical_escape = allowed / "nested" / ".." / ".." / "escaped.txt"
@@ -80,7 +80,7 @@ class FilesystemScopeAcceptanceTest(unittest.TestCase):
 
     def test_existing_symlink_component_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory)
+            base = Path(directory).resolve()
             allowed = base / "allowed"
             outside = base / "outside"
             allowed.mkdir()
@@ -93,6 +93,31 @@ class FilesystemScopeAcceptanceTest(unittest.TestCase):
 
             self.assertNotEqual(VerificationStatus.VERIFIED, result.verification_status)
             self.assertEqual("unchanged\n", target.read_text(encoding="utf-8"))
+            self.assertIn("symlink", result.result_card.reason.lower())
+
+    def test_request_root_below_symlink_cannot_hide_ancestor(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            trusted = base / "trusted"
+            outside = base / "outside"
+            outside_subdirectory = outside / "subdir"
+            trusted.mkdir()
+            outside_subdirectory.mkdir(parents=True)
+            (trusted / "link").symlink_to(outside, target_is_directory=True)
+            target = trusted / "link" / "subdir" / "target.txt"
+            target.write_text("unchanged\n", encoding="utf-8")
+
+            result = run_controlled(
+                target,
+                trusted / "link" / "subdir",
+                "changed\n",
+            )
+
+            self.assertNotEqual(VerificationStatus.VERIFIED, result.verification_status)
+            self.assertEqual(
+                "unchanged\n",
+                (outside_subdirectory / "target.txt").read_text(encoding="utf-8"),
+            )
             self.assertIn("symlink", result.result_card.reason.lower())
 
 

@@ -18,7 +18,7 @@ class ControlledWriteWorkflowAuditTest(unittest.TestCase):
     def test_success_reconstructs_ordered_safe_audit_and_current_snapshot(self) -> None:
         content = "audited content\n"
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             target = root / "result.txt"
             request = CapabilityRequest(
                 "filesystem.write",

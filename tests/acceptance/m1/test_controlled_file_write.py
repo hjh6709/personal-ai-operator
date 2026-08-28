@@ -25,7 +25,7 @@ class ControlledFileWriteAcceptanceTest(unittest.TestCase):
     def test_scoped_write_is_read_back_and_verified_without_redundant_wait(self) -> None:
         content = "approved content\n"
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             target = root / "result.txt"
             request = CapabilityRequest(
                 "filesystem.write",
