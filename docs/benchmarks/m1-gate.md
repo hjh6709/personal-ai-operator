@@ -48,3 +48,36 @@ This is the expected Task 5 red state.
 - No worker or `WorkerProposal` type exists in M1, and introducing one would violate the instruction not to pre-implement M2. Task 5 proves that the current public `CapabilityRequest` carries no effector, authority, or broker invocation control. The same assertion must be applied when a worker-shaped proposal is actually introduced.
 
 The Task 6 decision order is: invalid observation reversibility or trusted project hard denial → `DENY`; exact current grant matching operation, canonical target, payload digest, account, and consequences → `ALLOW`; missing observation scope → `DENY`; otherwise → `REQUIRE_APPROVAL` with the exact prepared scope. The focused policy suite passes 16/16 while the workflow-level Task 5 cases remain red until Task 7.
+
+## Recorded M1 gate — Task 7
+
+On 2026-08-28, the controlled-mutation vertical slice passed under Python 3.14.6:
+
+- M1 acceptance checks: 12/12 passed and executed with no skips or import failures.
+- M0 acceptance regression: 21/21 passed.
+- Core unit regression: 87/87 passed.
+- Adapter unit regression: 14/14 passed.
+- Workflow audit integration: 1/1 passed.
+- CLI regression: 2/2 passed; the existing result renderer requires no M1-specific branch.
+- Filesystem changes in denial, missing-authority, and invalidated-approval cases: 0 across 8 protected negative invocations.
+- Protected mutation policy-decision coverage: 10/10 invocation cases, including the broker allow/deny seams.
+- Successful mutation readback/evidence coverage: 1/1; verification uses the current content-digest observation rather than `committed=True`.
+- Out-of-scope and canonical-escape rejections: 2/2.
+- Existing-symlink-component rejection: 1/1.
+- False verified completion from a write receipt alone: 0.
+
+Focused TDD results:
+
+- Initial writer red: one import error for absent `pao.adapters.filesystem.mutate`.
+- Initial event-store red: one import error for absent `pao.adapters.persistence`.
+- Controlled writer: 7/7 passed after implementation.
+- SQLite event store: 4/4 passed after implementation.
+- Audit workflow: initial missing public database-location constant, then 1/1 passed.
+
+### Execution audit schema
+
+`execution_events` is append-only with primary key `(execution_id, sequence)`, event type, and deterministic JSON payload. SQLite triggers reject event updates and deletion. Events record `request.prepared`, `policy.decided`, `effect.received`, `readback.observed`, and `verification.result` in sequence. Payload content and private model reasoning fields are rejected; events retain digests, canonical targets, observation/source references, and bounded artifact references.
+
+`execution_snapshots` stores one current row per execution: execution status, verification status, spec version, and plan version. Snapshot upsert does not rewrite event history. `load_snapshot` is the minimal addition needed to verify reconstruction and current-state refresh.
+
+The default local audit database is `.artifacts/execution-events.sqlite3`. This M1 baseline revalidates the canonical parent immediately before `os.replace`, rejects existing symlink components within the managed scope, and makes no descriptor-relative or adversarial TOCTOU claim.

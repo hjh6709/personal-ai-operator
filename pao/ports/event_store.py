@@ -1,0 +1,13 @@
+from typing import Protocol
+
+from pao.domain.plan import ExecutionEvent, ExecutionSnapshot
+
+
+class EventStore(Protocol):
+    def append(self, event: ExecutionEvent) -> None: ...
+
+    def load(self, execution_id: str) -> tuple[ExecutionEvent, ...]: ...
+
+    def save_snapshot(self, snapshot: ExecutionSnapshot) -> None: ...
+
+    def load_snapshot(self, execution_id: str) -> ExecutionSnapshot | None: ...

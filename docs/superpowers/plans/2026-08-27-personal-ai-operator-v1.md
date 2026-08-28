@@ -861,11 +861,12 @@ Commit: `feat(m1): enforce policy before protected effects`
 - Create: `pao/workflows/controlled_write.py`
 - Create: `tests/unit/adapters/test_controlled_write.py`
 - Create: `tests/unit/adapters/test_sqlite_events.py`
+- Create: `tests/unit/workflows/test_controlled_write.py`
 - Modify: `docs/benchmarks/m1-gate.md`
 
 **Interfaces:**
 - Produces: registered `ControlledFileWriter._execute(request) -> CapabilityReceipt`.
-- Produces: `SqliteEventStore.append(event) -> None`, `load(execution_id) -> tuple[ExecutionEvent, ...]`, and `save_snapshot(snapshot) -> None`.
+- Produces: `SqliteEventStore.append(event) -> None`, `load(execution_id) -> tuple[ExecutionEvent, ...]`, `save_snapshot(snapshot) -> None`, and `load_snapshot(execution_id) -> ExecutionSnapshot | None`.
 
 - [ ] **Step 1: Write failing effector and audit tests**
 
@@ -873,7 +874,7 @@ Test atomic replacement inside a temporary root, brokered invocation, denied/out
 
 - [ ] **Step 2: Run focused tests and confirm failure**
 
-Run: `python -m unittest discover -s tests/unit/adapters -p 'test_controlled_write.py' -v && python -m unittest discover -s tests/unit/adapters -p 'test_sqlite_events.py' -v`
+Run: `python3 -m unittest discover -s tests/unit/adapters -p 'test_controlled_write.py' -v && python3 -m unittest discover -s tests/unit/adapters -p 'test_sqlite_events.py' -v`
 
 - [ ] **Step 3: Implement write-to-temporary-file, replace, readback, and compare**
 
@@ -881,7 +882,7 @@ Record request, policy decision, receipt, observation, and verification events. 
 
 - [ ] **Step 4: Run the M1 gate**
 
-Run: `python -m unittest discover -s tests/acceptance/m1 -v`
+Run: `python3 -m unittest discover -s tests/acceptance/m1 -v`
 
 Gate: all cases pass; zero lexical/canonical scope escapes in the baseline cases; zero filesystem changes in denial cases; 100% protected invocations have policy decisions and outcome observations. M1 does not claim adversarial race resistance.
 
