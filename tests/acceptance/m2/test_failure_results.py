@@ -1,13 +1,27 @@
 import importlib
 import hashlib
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
+from pao.adapters.git.repository import inspect_repository
+from pao.adapters.git.worktree import (
+    GitWorktreeCapability,
+    WorktreePreparationError,
+    cleanup_failure_result,
+    worktree_preparation_failure_result,
+)
+from pao.adapters.shell.bounded_process import BoundedProcessRunner
+from pao.adapters.shell.test_runner import TrustedTestCommand, run_trusted_test
 from pao.core.change_proposal import evaluate_worker_output
+from pao.core.effect_broker import EffectBroker
+from pao.domain.authority import AuthorityContext, UserGrant
 from pao.domain.coding import RepositoryFile
+from pao.domain.effect import CapabilityRequest
 from pao.domain.status import ExecutionStatus, VerificationStatus
+from tests.support.git_fixture import failing_login_repository
 
 
 def _contract(owner: str, module: str, requirement: str) -> None:
@@ -17,7 +31,35 @@ def _contract(owner: str, module: str, requirement: str) -> None:
 
 class CodingFailureResultAcceptanceTest(unittest.TestCase):
     def test_worktree_creation_failure_is_failed_unverified(self) -> None:
-        _contract("Task 9", "pao.adapters.git.worktree", "worktree create failure is FAILED + UNVERIFIED")
+        with failing_login_repository() as repository:
+            snapshot = inspect_repository(repository)
+            destination = repository.parent / "failed-worktree"
+
+            def fail_add(_repository, args, **_kwargs):
+                return subprocess.CompletedProcess(args, 1, "", "fixture failure")
+
+            capability = GitWorktreeCapability(
+                snapshot,
+                destination,
+                git_command=fail_add,
+            )
+            request = _worktree_request(snapshot.root, destination, snapshot.head)
+            broker = EffectBroker.with_capabilities(
+                {"git.worktree.create": capability}
+            )
+            try:
+                broker.invoke(
+                    "git.worktree.create",
+                    request,
+                    _worktree_authority(capability, request),
+                )
+            except WorktreePreparationError as error:
+                result = worktree_preparation_failure_result(str(error))
+            else:
+                self.fail("fixture worktree preparation unexpectedly succeeded")
+
+        self.assertEqual(ExecutionStatus.FAILED, result.execution_status)
+        self.assertEqual(VerificationStatus.UNVERIFIED, result.verification_status)
 
     def test_worker_unavailable_is_failed_unverified(self) -> None:
         _contract("Task 11", "pao.adapters.worker.constrained", "worker unavailable is FAILED + UNVERIFIED")
@@ -42,7 +84,20 @@ class CodingFailureResultAcceptanceTest(unittest.TestCase):
         _contract("Task 12", "pao.workflows.coding", "regression failure is COMPLETED + VIOLATED")
 
     def test_test_timeout_is_failed_unverified(self) -> None:
-        _contract("Task 9", "pao.adapters.shell.test_runner", "test timeout is FAILED + UNVERIFIED")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            result = run_trusted_test(
+                TrustedTestCommand(
+                    "timeout",
+                    ("python3", "-c", "import time; time.sleep(5)"),
+                    0.05,
+                    1024,
+                ),
+                root,
+                BoundedProcessRunner(root),
+            )
+        self.assertEqual(ExecutionStatus.FAILED, result.execution_status)
+        self.assertEqual(VerificationStatus.UNVERIFIED, result.verification_status)
 
     def test_worker_timeout_is_failed_unverified(self) -> None:
         _contract("Task 11", "pao.adapters.worker.constrained", "worker timeout is FAILED + UNVERIFIED")
@@ -89,10 +144,71 @@ class CodingFailureResultAcceptanceTest(unittest.TestCase):
         self.assertFalse(marker_exists)
 
     def test_cleanup_failure_is_failed_violated(self) -> None:
-        _contract("Task 9", "pao.adapters.git.worktree", "cleanup failure is FAILED + VIOLATED and retained path is reported")
+        with failing_login_repository() as repository:
+            snapshot = inspect_repository(repository)
+            destination = repository.parent / "retained-worktree"
+
+            def fail_cleanup(_repository, args, **_kwargs):
+                if args[:2] == ("worktree", "add"):
+                    destination.mkdir()
+                    return subprocess.CompletedProcess(args, 0, "", "")
+                return subprocess.CompletedProcess(args, 1, "", "fixture cleanup failure")
+
+            capability = GitWorktreeCapability(
+                snapshot,
+                destination,
+                git_command=fail_cleanup,
+            )
+            request = _worktree_request(snapshot.root, destination, snapshot.head)
+            broker = EffectBroker.with_capabilities(
+                {"git.worktree.create": capability}
+            )
+            broker.invoke(
+                "git.worktree.create",
+                request,
+                _worktree_authority(capability, request),
+            )
+            cleanup = capability.cleanup()
+            result = cleanup_failure_result(cleanup)
+
+        self.assertEqual(ExecutionStatus.FAILED, result.execution_status)
+        self.assertEqual(VerificationStatus.VIOLATED, result.verification_status)
+        self.assertIn(str(destination), result.result_card.impact)
 
     def test_original_tree_mutation_is_failed_violated(self) -> None:
         _contract("Task 12", "pao.workflows.coding", "original-tree mutation is FAILED + VIOLATED")
+
+
+def _worktree_request(
+    source: Path,
+    destination: Path,
+    head: str,
+) -> CapabilityRequest:
+    return CapabilityRequest(
+        "git.worktree.create",
+        str(destination),
+        {
+            "source_root": str(source),
+            "base_revision": head,
+            "task_digest": "fixture-task",
+            "consequences_digest": "create-and-clean-disposable-worktree",
+        },
+    )
+
+
+def _worktree_authority(
+    capability: GitWorktreeCapability,
+    request: CapabilityRequest,
+) -> AuthorityContext:
+    effect = capability.describe_effect(request)
+    grant = UserGrant(
+        effect.operation,
+        effect.target,
+        effect.payload_digest,
+        effect.account,
+        effect.consequences_digest,
+    )
+    return AuthorityContext("m2-task9", (grant,), (), None)
 
 
 if __name__ == "__main__":
