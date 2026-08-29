@@ -3,6 +3,7 @@ import hashlib
 import json
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -15,6 +16,10 @@ from pao.adapters.git.worktree import (
 )
 from pao.adapters.shell.bounded_process import BoundedProcessRunner
 from pao.adapters.shell.test_runner import TrustedTestCommand, run_trusted_test
+from pao.adapters.worker.constrained import (
+    ConstrainedCodingWorker,
+    ProposalSourceUnavailable,
+)
 from pao.core.change_proposal import evaluate_worker_output
 from pao.core.effect_broker import EffectBroker
 from pao.domain.authority import AuthorityContext, UserGrant
@@ -62,7 +67,22 @@ class CodingFailureResultAcceptanceTest(unittest.TestCase):
         self.assertEqual(VerificationStatus.UNVERIFIED, result.verification_status)
 
     def test_worker_unavailable_is_failed_unverified(self) -> None:
-        _contract("Task 11", "pao.adapters.worker.constrained", "worker unavailable is FAILED + UNVERIFIED")
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / "protected-effect-marker"
+            attempt = ConstrainedCodingWorker(
+                _UnavailableWorkerSource(),
+                timeout_seconds=1.0,
+            ).propose("fix login", "login.py: current source")
+            marker_exists = marker.exists()
+
+        self.assertIsNone(attempt.proposal)
+        self.assertEqual(ExecutionStatus.FAILED, attempt.failure.execution_status)
+        self.assertEqual(
+            VerificationStatus.UNVERIFIED,
+            attempt.failure.verification_status,
+        )
+        self.assertEqual((), attempt.failure.evidence_refs)
+        self.assertFalse(marker_exists)
 
     def test_opencode_rejection_selects_constrained_fallback(self) -> None:
         adr = (
@@ -100,7 +120,23 @@ class CodingFailureResultAcceptanceTest(unittest.TestCase):
         self.assertEqual(VerificationStatus.UNVERIFIED, result.verification_status)
 
     def test_worker_timeout_is_failed_unverified(self) -> None:
-        _contract("Task 11", "pao.adapters.worker.constrained", "worker timeout is FAILED + UNVERIFIED")
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / "protected-effect-marker"
+            attempt = ConstrainedCodingWorker(
+                _SlowWorkerSource(),
+                timeout_seconds=0.01,
+            ).propose("fix login", "login.py: current source")
+            time.sleep(0.08)
+            marker_exists = marker.exists()
+
+        self.assertIsNone(attempt.proposal)
+        self.assertEqual(ExecutionStatus.FAILED, attempt.failure.execution_status)
+        self.assertEqual(
+            VerificationStatus.UNVERIFIED,
+            attempt.failure.verification_status,
+        )
+        self.assertEqual((), attempt.failure.evidence_refs)
+        self.assertFalse(marker_exists)
 
     def test_malformed_proposal_is_failed_unverified(self) -> None:
         source = 'def is_authorized(username):\n    return username == "admin"\n'
@@ -209,6 +245,23 @@ def _worktree_authority(
         effect.consequences_digest,
     )
     return AuthorityContext("m2-task9", (grant,), (), None)
+
+
+class _UnavailableWorkerSource:
+    def generate(self, task_context: str, repository_context: str) -> str:
+        raise ProposalSourceUnavailable("fixture provider is offline")
+
+
+class _SlowWorkerSource:
+    def generate(self, task_context: str, repository_context: str) -> str:
+        time.sleep(0.05)
+        return (
+            '{"candidate_spec":null,"proposed_steps":[],"capability_requests":['
+            '{"operation":"filesystem.write","target":"login.py","payload":'
+            '{"content":"late output","base_sha256":"'
+            + "0" * 64
+            + '"}}]}'
+        )
 
 
 if __name__ == "__main__":
