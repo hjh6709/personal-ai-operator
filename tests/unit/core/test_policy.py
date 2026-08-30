@@ -1,6 +1,7 @@
 import unittest
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any, cast
 
 from pao.core.effect_broker import EffectBroker
 from pao.core.policy import RulePolicyGate
@@ -13,6 +14,7 @@ from pao.domain.effect import (
     EffectRequest,
     Externality,
     PolicyOutcome,
+    PaidCostClass,
     ResourceCost,
     Reversibility,
 )
@@ -29,6 +31,7 @@ def description(
     payload_digest: str = "payload-v1",
     account: str | None = None,
     consequences_digest: str = "replace-local-file",
+    paid_cost_class: PaidCostClass | None = PaidCostClass.ZERO_PAID,
 ) -> EffectDescription:
     return EffectDescription(
         operation=operation,
@@ -46,6 +49,7 @@ def description(
         target_identity_digest=None,
         account=account,
         consequences_digest=consequences_digest,
+        paid_cost_class=paid_cost_class,
     )
 
 
@@ -357,6 +361,51 @@ class RulePolicyGateTest(unittest.TestCase):
 
         self.assertEqual(PolicyOutcome.ALLOW, decision.outcome)
         self.assertEqual("exact_authority_match", decision.reason_code)
+
+    def test_required_zero_paid_policy_allows_only_explicit_trusted_zero(self) -> None:
+        policy = ProjectPolicy(require_zero_paid_cost=True)
+        zero_paid = description(paid_cost_class=PaidCostClass.ZERO_PAID)
+
+        decision = self.gate.decide(
+            effect(zero_paid),
+            authority(grant_for(zero_paid), project_policy=policy),
+        )
+
+        self.assertEqual(PolicyOutcome.ALLOW, decision.outcome)
+
+    def test_required_zero_paid_policy_denies_paid_unknown_or_missing_cost(self) -> None:
+        policy = ProjectPolicy(require_zero_paid_cost=True)
+        cases = (
+            (PaidCostClass.MAY_INCUR_PAID_COST, "paid_cost_denied"),
+            (PaidCostClass.UNKNOWN, "paid_cost_unknown"),
+            (None, "paid_cost_unknown"),
+        )
+
+        for paid_cost_class, reason in cases:
+            with self.subTest(paid_cost_class=paid_cost_class):
+                item = description(paid_cost_class=paid_cost_class)
+                decision = self.gate.decide(
+                    effect(item),
+                    authority(grant_for(item), project_policy=policy),
+                )
+                self.assertEqual(PolicyOutcome.DENY, decision.outcome)
+                self.assertEqual(reason, decision.reason_code)
+
+    def test_malformed_cost_classification_is_unknown_not_zero_paid(self) -> None:
+        item = description(
+            paid_cost_class=cast(Any, "zero_paid"),
+        )
+
+        decision = self.gate.decide(
+            effect(item),
+            authority(
+                grant_for(item),
+                project_policy=ProjectPolicy(require_zero_paid_cost=True),
+            ),
+        )
+
+        self.assertEqual(PolicyOutcome.DENY, decision.outcome)
+        self.assertEqual("paid_cost_unknown", decision.reason_code)
 
 
 @dataclass

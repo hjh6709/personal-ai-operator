@@ -12,6 +12,7 @@ from pao.domain.effect import (
     EffectCategory,
     EffectDescription,
     Externality,
+    PaidCostClass,
     ResourceCost,
     Reversibility,
 )
@@ -52,6 +53,7 @@ class ControlledFileWriter:
             target_identity_digest=_sha256(str(canonical_target).encode("utf-8")),
             account=account,
             consequences_digest=consequences_digest,
+            paid_cost_class=PaidCostClass.ZERO_PAID,
         )
 
     def _execute(self, request: CapabilityRequest) -> CapabilityReceipt:

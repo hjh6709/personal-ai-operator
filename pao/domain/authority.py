@@ -27,6 +27,7 @@ class ProjectPolicy:
     max_resource_units: float | None = None
     deny_sensitive_data: bool = False
     allowed_working_state_operations: tuple[str, ...] = ()
+    require_zero_paid_cost: bool = False
 
     def __post_init__(self) -> None:
         unknown = set(self.allowed_working_state_operations) - WORKING_STATE_OPERATIONS

@@ -15,6 +15,7 @@ from pao.domain.effect import (
     Externality,
     PolicyDecision,
     PolicyOutcome,
+    PaidCostClass,
     Reversibility,
 )
 
@@ -123,6 +124,11 @@ def _hard_denial_reason(
     description: EffectDescription,
     project_policy: ProjectPolicy | None,
 ) -> str | None:
+    if project_policy is not None and project_policy.require_zero_paid_cost:
+        if description.paid_cost_class is PaidCostClass.MAY_INCUR_PAID_COST:
+            return "paid_cost_denied"
+        if description.paid_cost_class is not PaidCostClass.ZERO_PAID:
+            return "paid_cost_unknown"
     if (
         description.category is EffectCategory.OBSERVE
         and description.reversibility is not Reversibility.REVERSIBLE

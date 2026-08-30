@@ -25,6 +25,12 @@ class Externality(Enum):
     EXTERNAL_SYSTEM = "external_system"
 
 
+class PaidCostClass(Enum):
+    ZERO_PAID = "zero_paid"
+    MAY_INCUR_PAID_COST = "may_incur_paid_cost"
+    UNKNOWN = "unknown"
+
+
 @dataclass(frozen=True)
 class ResourceCost:
     units: float
@@ -58,6 +64,7 @@ class EffectDescription:
     target_identity_digest: str | None
     account: str | None = None
     consequences_digest: str = ""
+    paid_cost_class: PaidCostClass | None = None
 
 
 @dataclass(frozen=True)

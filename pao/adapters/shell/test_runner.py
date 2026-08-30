@@ -10,6 +10,7 @@ from pao.domain.effect import (
     EffectCategory,
     EffectDescription,
     Externality,
+    PaidCostClass,
     ResourceCost,
     Reversibility,
 )
@@ -54,6 +55,7 @@ class TrustedTestCapability:
             payload_digest=_command_digest(self._command),
             target_identity_digest=None,
             consequences_digest="run-trusted-test",
+            paid_cost_class=PaidCostClass.ZERO_PAID,
         )
 
     def _execute(self, request: CapabilityRequest) -> CapabilityReceipt:

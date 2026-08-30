@@ -9,6 +9,7 @@ from pao.domain.effect import (
     EffectCategory,
     EffectDescription,
     Externality,
+    PaidCostClass,
     ResourceCost,
     Reversibility,
 )
@@ -33,6 +34,7 @@ class GitDiffCapability:
             resource_cost=ResourceCost(1.0),
             payload_digest="empty-payload",
             target_identity_digest=None,
+            paid_cost_class=PaidCostClass.ZERO_PAID,
         )
 
     def _execute(self, request: CapabilityRequest) -> CapabilityReceipt:
