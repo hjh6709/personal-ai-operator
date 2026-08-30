@@ -17,6 +17,10 @@ class ProposalSourceUnavailable(RuntimeError):
     pass
 
 
+class ProposalSourceTimeout(ProposalSourceUnavailable):
+    pass
+
+
 @dataclass(frozen=True)
 class WorkerAttempt:
     proposal: WorkerProposal | None
@@ -45,6 +49,8 @@ class ConstrainedCodingWorker:
         try:
             outcome = completed.get(timeout=self._timeout_seconds)
         except queue.Empty:
+            return WorkerAttempt(None, _worker_failure("Selected worker timed out."))
+        if isinstance(outcome, ProposalSourceTimeout):
             return WorkerAttempt(None, _worker_failure("Selected worker timed out."))
         if isinstance(outcome, ProposalSourceUnavailable):
             return WorkerAttempt(None, _worker_failure("Selected worker is unavailable."))
