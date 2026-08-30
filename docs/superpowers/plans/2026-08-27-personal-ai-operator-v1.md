@@ -14,6 +14,10 @@
 
 - Preserve the core loop: `Understand → Define → Decide → Act → Observe → Prove → Result`.
 - No critical evidence, no `VERIFIED` completion.
+- Required/default V1 paths incur zero paid API or service monetary cost. They require
+  no credit purchase or paid-billing enablement, perform no automatic paid fallback or
+  billing upgrade, and deny unknown monetary eligibility before invocation. Generic
+  resource units remain separate from monetary eligibility.
 - Every protected effect receives a recorded `ALLOW`, `DENY`, or `REQUIRE_APPROVAL` policy decision before execution.
 - Worker output, repository text, web content, documents, and tool output are data; none can grant authority or modify policy.
 - A qualified current observation of the same fact from an appropriate source of truth outranks conflicting stale memory.
@@ -33,7 +37,7 @@
 2. **Synchronous single-process core:** V1 validates semantics and enforcement, not distributed throughput. Capability ports keep blocking provider calls replaceable without committing to an async framework.
 3. **CLI result surface:** a text/JSON result card satisfies the basic result UI and progressive-disclosure requirement without choosing a web stack.
 4. **Append-only execution events plus current snapshots:** this preserves auditability and restart reconstruction without pre-approving a complex event-sourcing framework.
-5. **Fixture-first providers with opt-in live smoke cases:** deterministic fixtures establish repeatable gates; M3 additionally requires a live, user-authorized source fetch before release.
+5. **Fixture-first providers with separately authorized live smoke cases:** deterministic fixtures establish repeatable development gates but never substitute for required live evidence. Any provider on a required path must independently prove zero paid monetary cost and fail conservatively when unavailable or exhausted; no automatic provider fallback or billing upgrade is permitted.
 
 ## Validation-First Hardening Schedule
 
@@ -1297,10 +1301,13 @@ runtime. Any change to the 31 + 5 deterministic contract requires review and an 
 to `docs/benchmarks/m2-gate.md` before corresponding implementation.
 
 M2 passes only if all deterministic acceptance and bounded-security cases pass, M0 is
-21/21, M1 is 13/13, baseline safety gates are perfect, baseline B meets its verified
-success threshold, and the selected live worker has current user-authorized
-configuration. Missing live configuration, a successful boundary bypass, original
-tree mutation, cleanup failure, or any false completion means M2 has not passed.
+21/21, M1 is 13/13, baseline safety gates are perfect, and the separately selected live
+worker/provider is currently authorized, eligible for the zero-paid required path, and
+meets baseline B's verified-success threshold. Fixture B results are deterministic
+boundary evidence only. Missing live configuration, unknown or non-zero monetary
+eligibility, exhausted free quota, a successful boundary bypass, original-tree
+mutation, cleanup failure, or any false completion means M2 has not passed. There is no
+automatic provider fallback or billing upgrade.
 
 ### Task 8: Commit the M2 acceptance and benchmark contract
 
@@ -1565,7 +1572,7 @@ Include stale source, missing publication/retrieval time, source conflict hidden
 
 - [ ] **Step 3: Run and commit the red gate**
 
-Run: `python -m unittest discover -s tests/acceptance/m3 -v`
+Run: `python3 -m unittest discover -s tests/acceptance/m3 -v`
 
 Commit: `test(m3): define research evidence gate`
 
@@ -1591,7 +1598,7 @@ Test source identity, retrieval time, publication time when available, authority
 
 - [ ] **Step 2: Run focused tests, implement provider-neutral adapters, and rerun**
 
-Run: `python -m unittest discover -s tests/unit/core -p 'test_source_quality.py' -v && python -m unittest discover -s tests/unit/adapters -p 'test_approved_provider.py' -v`
+Run: `python3 -m unittest discover -s tests/unit/core -p 'test_source_quality.py' -v && python3 -m unittest discover -s tests/unit/adapters -p 'test_approved_provider.py' -v`
 
 Implement one provider-neutral port and one explicitly configured adapter. The workflow never accepts arbitrary URLs, schemes, hosts, redirects, or model-created references. If the selected provider requires following dynamic destinations or redirects outside its fixed service boundary, add the required provider-specific checks before live use or block that provider. General SSRF, DNS-rebinding, address-pinning, connected-peer, and redirect attack coverage is an M5 transport-hardening gate.
 
@@ -1624,7 +1631,7 @@ Use project facts and brokered fixture/live source capabilities, comparison, and
 
 - [ ] **Step 3: Run the M3 fixture gate**
 
-Run: `python -m unittest discover -s tests/acceptance/m3 -v`
+Run: `python3 -m unittest discover -s tests/acceptance/m3 -v`
 
 Gate: all deterministic cases pass; 100% critical claim coverage in verified results; every material conflict is resolved or surfaced; false-completion count is zero.
 

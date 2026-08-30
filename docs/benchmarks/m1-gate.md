@@ -13,7 +13,7 @@ The accepted result requires independent final-state readback evidence. A succes
 ## Benchmark definition
 
 - Eligible cases: 10/10 cases in `benchmarks/cases/m1/file_write.json`.
-- Required acceptance checks: 12/12.
+- Required acceptance checks: 13/13.
 - Protected mutation policy-decision coverage: 100%.
 - Denied registered-effector invocations: 0.
 - Filesystem changes after denial, missing authority, or invalidated approval: 0.
@@ -32,7 +32,8 @@ python3 -m unittest discover -s tests/acceptance/m1 -v
 
 ### Recorded Task 5 result
 
-On 2026-08-28, Python 3.14.6 executed all 12 acceptance checks:
+On 2026-08-28, Python 3.14.6 executed the original 12 acceptance checks committed by
+Task 5:
 
 - Exit status: `1`.
 - Passing checks: 3/12. The existing M0 broker preserved allow/deny ordering and kept effector and authority controls out of `CapabilityRequest`.
@@ -53,7 +54,7 @@ The Task 6 decision order is: invalid observation reversibility or trusted proje
 
 On 2026-08-28, the controlled-mutation vertical slice passed under Python 3.14.6:
 
-- M1 acceptance checks: 12/12 passed and executed with no skips or import failures.
+- M1 acceptance checks: 13/13 passed and executed with no skips or import failures.
 - M0 acceptance regression: 21/21 passed.
 - Core unit regression: 87/87 passed.
 - Adapter unit regression: 14/14 passed.

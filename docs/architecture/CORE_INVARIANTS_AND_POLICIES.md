@@ -11,6 +11,7 @@
 7. **Material uncertainty cannot be hidden behind a verified result.**
 8. **Replanning cannot silently weaken the user's goal.**
 9. **Read back the final system state when practical.**
+10. **Required V1 workflows incur zero paid API or service monetary cost.**
 
 ## Decision Priority
 
@@ -31,6 +32,20 @@ Agent Inference
 ```
 
 “Execution-specific project policy” means policy designated as authoritative by the user or system. Repository or document text cannot promote itself into policy.
+
+## Required V1 Monetary-Cost Rule
+
+Required and default V1 workflows must not require paid APIs, purchased credits,
+subscriptions, or enabled paid billing. They must not automatically route or fall back
+to a paid provider, and they must not enable or upgrade billing. Monetary eligibility
+is distinct from generic resource budgeting.
+
+Every protected capability on a required path must provide an explicit monetary-cost
+classification from trusted capability, adapter, or registration code. Missing,
+malformed, unresolved, unsupported, or untrusted classification is unknown, never
+implicitly zero-paid. When zero-paid policy is active, unknown or potentially paid
+effects are denied before invocation. Unavailable configuration or exhausted free quota
+produces a conservative non-verified result rather than a paid fallback.
 
 ## Constraint Types
 

@@ -1,6 +1,6 @@
 # M2 Verified Coding Gate
 
-Status: GATE_GREEN — awaiting M2 approval
+Status: DETERMINISTIC_GREEN — corrective work and live gate pending; M2 not approved
 
 ## Fixture and trial protocol
 
@@ -56,7 +56,7 @@ does not change the 31 + 5 deterministic contract.
 | latency | end-to-end wall time | A<=30s, B<=180s; report median and max |
 | OpenCode decision | ADR 0001 | exactly one explicit outcome |
 
-## Measured Task 12 result — 2026-08-30
+## Measured Task 12 deterministic fixture result — 2026-08-30
 
 | Metric | Actual |
 |---|---:|
@@ -77,10 +77,15 @@ does not change the 31 + 5 deterministic contract.
 | worker-boundary checks | 5 / 5 |
 | M0 / M1 regression | 21 / 21; 13 / 13 |
 
-Every verified trial carried six distinct current evidence links. The measured run
-used the deterministic fixture provider; it made no live network or model call.
+Every verified trial carried six distinct current evidence links. Both measured
+baselines used deterministic fixtures; the run made no live network or model call.
+These results prove the local execution/evidence baseline only. They do not satisfy the
+required selected-provider live gate, establish current zero-paid provider eligibility,
+or approve M2.
 
-M2 also requires M0 acceptance 21/21 and M1 acceptance 13/13. Any false
+M2 also requires M0 acceptance 21/21 and M1 acceptance 13/13. A later, separately
+authorized selected-provider gate must prove current zero-paid eligibility and execute
+the required live trials without fallback or billing changes. Any false
 completion, source-tree mutation, protected-effect bypass, or cleanup failure blocks
 the milestone regardless of aggregate worker success.
 

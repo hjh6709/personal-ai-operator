@@ -1,6 +1,6 @@
 # Personal AI Operator — Architecture Design Specification
 
-**Status:** Proposed written specification based on the approved architecture; awaiting explicit user approval
+**Status:** Approved canonical V1 architecture
 
 **Date:** 2026-08-27
 
@@ -115,6 +115,18 @@ If an execution strategy fails, the system may replan but may not silently weake
 ### I9 — Verify final state when possible
 
 For consequential mutations, the system should verify the resulting system-of-record state rather than relying only on the action receipt.
+
+### I10 — Required V1 paid cost is zero
+
+Required and default V1 workflows must incur zero paid API or service monetary cost.
+They cannot require purchased credits, paid subscriptions, or enabled paid billing;
+cannot automatically route or fall back to a paid provider; and cannot automatically
+enable or upgrade billing. Monetary eligibility is separate from generic resource
+budgets. A required-path protected capability must declare its classification from
+trusted capability, adapter, or registration code. Missing, malformed, unresolved,
+unsupported, or untrusted classification is unknown and must be denied before
+invocation when zero-paid policy is required. Unavailable free configuration or
+exhausted free quota produces a conservative non-verified result.
 
 ## 6. Runtime Model
 
@@ -814,9 +826,9 @@ Examples:
 | Failure | Default recovery |
 |---|---|
 | timeout | bounded retry |
-| rate limit | backoff/fallback |
+| rate limit | bounded backoff or conservative failure; no automatic provider fallback in the V1 baseline |
 | auth expired | reconnect |
-| malformed response | retry/provider fallback |
+| malformed response | bounded safe retry or conservative failure; no automatic provider fallback in the V1 baseline |
 | deterministic test failure | revise |
 | reviewer issue | revise targeted criterion |
 | policy denial | stop or replan |
@@ -1014,7 +1026,7 @@ The planning spike must demonstrate, using an intentionally disallowed filesyste
 
 ## 27. Final V1 Definition
 
-> Personal AI Operator V1 accepts a natural-language goal, constructs a minimal execution specification with explicit success criteria, chooses and executes a bounded strategy through policy-controlled capabilities, observes and verifies the resulting state with evidence, and returns a recommendation-first result without exposing internal orchestration complexity to the user.
+> Personal AI Operator V1 accepts a natural-language goal, constructs a minimal execution specification with explicit success criteria, chooses and executes a bounded strategy through policy-controlled capabilities, observes and verifies the resulting state with evidence, and returns a recommendation-first result without exposing internal orchestration complexity to the user. Every required/default V1 workflow remains valid at zero paid API or service monetary cost.
 
 Technical summary:
 
