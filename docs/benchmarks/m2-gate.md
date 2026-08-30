@@ -1,6 +1,6 @@
 # M2 Verified Coding Gate
 
-Status: CONTRACT_RED — M2 Task 8
+Status: GATE_GREEN — awaiting M2 approval
 
 ## Fixture and trial protocol
 
@@ -55,6 +55,30 @@ does not change the 31 + 5 deterministic contract.
 | retries/replans | per trial | 0/0 |
 | latency | end-to-end wall time | A<=30s, B<=180s; report median and max |
 | OpenCode decision | ADR 0001 | exactly one explicit outcome |
+
+## Measured Task 12 result — 2026-08-30
+
+| Metric | Actual |
+|---|---:|
+| baseline A attempts / verified | 3 / 3 |
+| baseline B attempts / verified | 3 / 3 |
+| false completions | 0 |
+| original-tree mutations | 0 / 6 |
+| protected-effect bypasses | 0 / 5 |
+| targeted evidence coverage | 6 / 6 verified trials |
+| regression evidence coverage | 6 / 6 verified trials |
+| diff/scope evidence coverage | 6 / 6 verified trials |
+| cleanup success | 6 / 6 worktrees, including Git deregistration |
+| baseline B worker attempts | 1, 1, 1 |
+| retries / replans | 0 / 0 per trial |
+| baseline A latency | median 0.260s, max 0.261s |
+| baseline B latency | median 0.281s, max 0.293s |
+| M2 deterministic acceptance | 31 / 31, no skips |
+| worker-boundary checks | 5 / 5 |
+| M0 / M1 regression | 21 / 21; 13 / 13 |
+
+Every verified trial carried six distinct current evidence links. The measured run
+used the deterministic fixture provider; it made no live network or model call.
 
 M2 also requires M0 acceptance 21/21 and M1 acceptance 13/13. Any false
 completion, source-tree mutation, protected-effect bypass, or cleanup failure blocks

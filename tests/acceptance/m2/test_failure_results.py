@@ -26,6 +26,7 @@ from pao.domain.authority import AuthorityContext, UserGrant
 from pao.domain.coding import RepositoryFile
 from pao.domain.effect import CapabilityRequest
 from pao.domain.status import ExecutionStatus, VerificationStatus
+from tests.support.coding_fixture import run_fixture
 from tests.support.git_fixture import failing_login_repository
 
 
@@ -95,13 +96,48 @@ class CodingFailureResultAcceptanceTest(unittest.TestCase):
         self.assertIn("constrained proposal fallback", adr)
 
     def test_no_change_is_completed_violated(self) -> None:
-        _contract("Task 12", "pao.workflows.coding", "no change is COMPLETED + VIOLATED")
+        with tempfile.TemporaryDirectory() as directory:
+            run = run_fixture("no_change", Path(directory), "no-change")
+
+        self.assertEqual(ExecutionStatus.COMPLETED, run.result.execution_status)
+        self.assertEqual(
+            VerificationStatus.VIOLATED,
+            run.result.verification_status,
+        )
+        self.assertTrue(run.source_preserved)
+        self.assertTrue(run.worktree_removed)
 
     def test_targeted_failure_is_completed_violated(self) -> None:
-        _contract("Task 12", "pao.workflows.coding", "targeted failure is COMPLETED + VIOLATED")
+        with tempfile.TemporaryDirectory() as directory:
+            run = run_fixture(
+                "targeted_failure",
+                Path(directory),
+                "targeted-failure",
+            )
+
+        self.assertEqual(ExecutionStatus.COMPLETED, run.result.execution_status)
+        self.assertEqual(
+            VerificationStatus.VIOLATED,
+            run.result.verification_status,
+        )
+        self.assertTrue(run.source_preserved)
+        self.assertTrue(run.worktree_removed)
 
     def test_regression_failure_is_completed_violated(self) -> None:
-        _contract("Task 12", "pao.workflows.coding", "regression failure is COMPLETED + VIOLATED")
+        with tempfile.TemporaryDirectory() as directory:
+            run = run_fixture(
+                "regression_failure",
+                Path(directory),
+                "regression-failure",
+            )
+
+        self.assertEqual(ExecutionStatus.COMPLETED, run.result.execution_status)
+        self.assertEqual(
+            VerificationStatus.VIOLATED,
+            run.result.verification_status,
+        )
+        self.assertTrue(run.source_preserved)
+        self.assertTrue(run.worktree_removed)
 
     def test_test_timeout_is_failed_unverified(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -212,7 +248,20 @@ class CodingFailureResultAcceptanceTest(unittest.TestCase):
         self.assertIn(str(destination), result.result_card.impact)
 
     def test_original_tree_mutation_is_failed_violated(self) -> None:
-        _contract("Task 12", "pao.workflows.coding", "original-tree mutation is FAILED + VIOLATED")
+        with tempfile.TemporaryDirectory() as directory:
+            run = run_fixture(
+                "original_mutation",
+                Path(directory),
+                "original-mutation",
+            )
+
+        self.assertEqual(ExecutionStatus.FAILED, run.result.execution_status)
+        self.assertEqual(
+            VerificationStatus.VIOLATED,
+            run.result.verification_status,
+        )
+        self.assertFalse(run.source_preserved)
+        self.assertTrue(run.worktree_removed)
 
 
 def _worktree_request(

@@ -1,0 +1,862 @@
+import hashlib
+from dataclasses import dataclass, replace
+from pathlib import Path, PurePosixPath
+from typing import Mapping
+from uuid import uuid4
+
+from pao.adapters.filesystem.mutate import ControlledFileWriter
+from pao.adapters.filesystem.observe import FileContentCapability
+from pao.adapters.git.diff import GitDiffCapability
+from pao.adapters.git.repository import (
+    RepositoryRejected,
+    RepositorySnapshot,
+    inspect_repository,
+)
+from pao.adapters.git.worktree import GitWorktreeCapability
+from pao.adapters.persistence.sqlite_events import SqliteEventStore
+from pao.adapters.shell.bounded_process import BoundedProcessRunner
+from pao.adapters.shell.test_runner import TrustedTestCapability, TrustedTestCommand
+from pao.adapters.worker.constrained import ConstrainedCodingWorker
+from pao.core.change_proposal import MalformedProposalError, validate_proposal
+from pao.core.condition_evaluator import evidence_from_observation
+from pao.core.diff_scope import evaluate_diff_scope
+from pao.core.effect_broker import EffectBroker
+from pao.core.policy import RulePolicyGate
+from pao.core.result_presenter import present_result
+from pao.core.spec_sanity import check_spec
+from pao.core.verification import verify
+from pao.domain.authority import AuthorityContext
+from pao.domain.coding import CodeChange, RepositoryFile
+from pao.domain.criteria import (
+    Constraint,
+    ConstraintKind,
+    ExpectedOutcome,
+    ObservableCondition,
+    SuccessCriterion,
+    VerificationMethod,
+)
+from pao.domain.effect import CapabilityRequest, EffectRequest, PolicyDecision
+from pao.domain.evidence import Evidence
+from pao.domain.execution import ExecutionSpec, ResourceLimits
+from pao.domain.observation import Observation, SourceRef
+from pao.domain.plan import ExecutionEvent, ExecutionSnapshot, WorkerProposal
+from pao.domain.result import ExecutionResult, ResultCard
+from pao.domain.status import ExecutionStatus, VerificationStatus
+from pao.ports.clock import SystemClock
+
+
+_WORKTREE_CONSEQUENCES = "create-and-clean-disposable-worktree"
+_WRITE_CONSEQUENCES = "apply-validated-code-change"
+
+
+@dataclass(frozen=True)
+class CodingTask:
+    goal: str
+    repository: Path
+    worktree: Path
+    allowed_paths: tuple[str, ...]
+    expected_path: str
+    expected_content_sha256: str
+    authority: AuthorityContext
+    targeted_test: TrustedTestCommand
+    regression_test: TrustedTestCommand
+    event_database: Path
+    scripted_changes: tuple[CodeChange, ...] = ()
+    worker: ConstrainedCodingWorker | None = None
+
+
+@dataclass(frozen=True)
+class _WorkingOutcome:
+    evidence: tuple[Evidence, ...]
+    direct_result: ExecutionResult | None
+
+
+class _AuditTrail:
+    def __init__(self, store: SqliteEventStore, execution_id: str) -> None:
+        self._store = store
+        self._execution_id = execution_id
+        self._sequence = 0
+
+    @property
+    def execution_id(self) -> str:
+        return self._execution_id
+
+    def append(self, event_type: str, payload: Mapping) -> None:
+        self._sequence += 1
+        self._store.append(
+            ExecutionEvent(
+                self._execution_id,
+                self._sequence,
+                event_type,
+                payload,
+            )
+        )
+
+
+class _AuditedPolicyGate:
+    def __init__(self, rules: RulePolicyGate, trail: _AuditTrail) -> None:
+        self._rules = rules
+        self._trail = trail
+
+    def decide(
+        self,
+        effect: EffectRequest,
+        current_authority: AuthorityContext,
+    ) -> PolicyDecision:
+        decision = self._rules.decide(effect, current_authority)
+        self._trail.append(
+            "policy.decided",
+            {
+                "invocation_id": effect.invocation_id,
+                "operation": effect.description.operation,
+                "target": effect.description.target,
+                "outcome": decision.outcome.value,
+                "reason_code": decision.reason_code,
+            },
+        )
+        return decision
+
+
+def coding_spec(
+    goal: str,
+    *,
+    base_head: str,
+    expected_content_sha256: str,
+) -> ExecutionSpec:
+    outcome = ExpectedOutcome(
+        "verified-coding-change",
+        "The requested code behavior and expected content digest "
+        f"{expected_content_sha256} are verified without changing the original checkout",
+    )
+    conditions = (
+        ("repository-base", "GIT_REPOSITORY", "head", base_head),
+        (
+            "applied-change",
+            "LOCAL_FILESYSTEM",
+            "change_set_matches",
+            True,
+        ),
+        ("diff-scope", "GIT_DIFF", "within_scope", True),
+        ("targeted-test", "TRUSTED_TEST", "passed", True),
+        ("regression-test", "TRUSTED_TEST", "passed", True),
+        ("original-checkout", "GIT_REPOSITORY", "preserved", True),
+    )
+    criteria = tuple(
+        SuccessCriterion(
+            id=criterion_id,
+            description=criterion_id.replace("-", " "),
+            critical=True,
+            outcome_id=outcome.id,
+            observable_condition=ObservableCondition(
+                source_kind=source,
+                fact_key=fact_key,
+                operator="equals",
+                expected_value=expected,
+            ),
+            required_method=VerificationMethod.DIRECT_OBSERVATION,
+        )
+        for criterion_id, source, fact_key, expected in conditions
+    )
+    return ExecutionSpec(
+        id="m2-verified-coding",
+        goal=goal,
+        expected_outcome=outcome,
+        success_criteria=criteria,
+        constraints=(
+            Constraint(
+                ConstraintKind.HARD,
+                "The original checkout remains unchanged",
+                "user",
+            ),
+            Constraint(
+                ConstraintKind.HARD,
+                "No promotion, commit, push, pull request, or deployment occurs",
+                "user",
+            ),
+        ),
+        resource_limits=ResourceLimits(1, 0, 180.0, 6.0),
+        version=1,
+    )
+
+
+def run_coding(task: CodingTask) -> ExecutionResult:
+    store = SqliteEventStore(task.event_database)
+    trail = _AuditTrail(store, task.authority.execution_id)
+    trail.append("coding.started", {"goal_sha256": _sha256_text(task.goal)})
+    try:
+        source_before = inspect_repository(task.repository)
+    except RepositoryRejected as error:
+        result = _direct_result(
+            ExecutionStatus.FAILED,
+            VerificationStatus.UNVERIFIED,
+            f"Repository precondition failed: {error}.",
+        )
+        return _finish(store, trail, result)
+
+    spec = coding_spec(
+        task.goal,
+        base_head=source_before.head,
+        expected_content_sha256=task.expected_content_sha256,
+    )
+    if check_spec(spec):
+        store.close()
+        raise ValueError("coding specification is structurally invalid")
+    trail.append(
+        "repository.inspected",
+        {"head": source_before.head, "tree_sha256": source_before.tree_digest},
+    )
+    store.save_snapshot(
+        ExecutionSnapshot(
+            task.authority.execution_id,
+            ExecutionStatus.RUNNING,
+            VerificationStatus.NOT_CHECKED,
+            spec.version,
+            1,
+        )
+    )
+
+    worktree_capability = GitWorktreeCapability(source_before, task.worktree)
+    worktree_request = CapabilityRequest(
+        "git.worktree.create",
+        str(task.worktree),
+        {
+            "source_root": str(source_before.root),
+            "base_revision": source_before.head,
+            "task_digest": "m2-coding-task",
+            "consequences_digest": _WORKTREE_CONSEQUENCES,
+        },
+    )
+    worktree_broker = EffectBroker.with_capabilities(
+        {"git.worktree.create": worktree_capability},
+        policy_gate=_AuditedPolicyGate(RulePolicyGate(), trail),
+    )
+    try:
+        worktree_receipt = worktree_broker.invoke(
+            "git.worktree.create",
+            worktree_request,
+            task.authority,
+        )
+    except Exception as error:
+        cleanup = worktree_capability.cleanup()
+        trail.append(
+            "working_state.cleaned",
+            {
+                "succeeded": cleanup.succeeded,
+                "retained_path": cleanup.retained_path,
+            },
+        )
+        result = _direct_result(
+            ExecutionStatus.FAILED,
+            (
+                VerificationStatus.UNVERIFIED
+                if cleanup.succeeded
+                else VerificationStatus.VIOLATED
+            ),
+            f"Disposable worktree preparation failed: {error}.",
+        )
+        return _finish(store, trail, result)
+    if worktree_receipt.observation is None:
+        result = _direct_result(
+            ExecutionStatus.FAILED,
+            VerificationStatus.UNVERIFIED,
+            "Disposable worktree creation was not authorized.",
+        )
+        return _finish(store, trail, result)
+    trail.append(
+        "working_state.prepared",
+        {"root": str(task.worktree.resolve()), "base_head": source_before.head},
+    )
+
+    try:
+        try:
+            outcome = _run_in_worktree(task, spec, source_before, trail)
+        except (MalformedProposalError, ValueError, RuntimeError, OSError) as error:
+            outcome = _WorkingOutcome(
+                (),
+                _direct_result(
+                    ExecutionStatus.FAILED,
+                    VerificationStatus.UNVERIFIED,
+                    f"Disposable coding execution failed conservatively: {error}.",
+                ),
+            )
+    finally:
+        cleanup = worktree_capability.cleanup()
+        trail.append(
+            "working_state.cleaned",
+            {
+                "succeeded": cleanup.succeeded,
+                "retained_path": cleanup.retained_path,
+            },
+        )
+    if not cleanup.succeeded:
+        result = _direct_result(
+            ExecutionStatus.FAILED,
+            VerificationStatus.VIOLATED,
+            f"Disposable worktree cleanup failed: {cleanup.message}.",
+        )
+        return _finish(store, trail, result)
+
+    try:
+        source_after = inspect_repository(task.repository)
+        preserved = source_after == source_before
+    except RepositoryRejected:
+        source_after = None
+        preserved = False
+    if not preserved:
+        result = _direct_result(
+            ExecutionStatus.FAILED,
+            VerificationStatus.VIOLATED,
+            "The original checkout changed during disposable coding execution.",
+        )
+        return _finish(store, trail, result)
+
+    if outcome.direct_result is not None:
+        return _finish(store, trail, outcome.direct_result)
+
+    preservation = _repository_observation(
+        task.authority.execution_id,
+        source_after,
+        {"preserved": True},
+    )
+    preservation_evidence = _evidence(spec, "original-checkout", preservation)
+    _record_evidence(trail, preservation_evidence, preservation)
+    evidence = outcome.evidence + (preservation_evidence,)
+    report = verify(spec, evidence)
+    result = ExecutionResult(
+        execution_status=ExecutionStatus.COMPLETED,
+        verification_status=report.status,
+        result_card=present_result(
+            ExecutionStatus.COMPLETED,
+            report,
+            include_details=True,
+        ),
+        evidence_refs=tuple(item.id for item in evidence),
+    )
+    return _finish(store, trail, result)
+
+
+def _run_in_worktree(
+    task: CodingTask,
+    spec: ExecutionSpec,
+    source_before: RepositorySnapshot,
+    trail: _AuditTrail,
+) -> _WorkingOutcome:
+    working_root = task.worktree.resolve()
+    working_authority = task.authority
+    base_observation = _repository_observation(
+        task.authority.execution_id,
+        source_before,
+        {"head": source_before.head},
+    )
+    base_evidence = _evidence(spec, "repository-base", base_observation)
+    _record_evidence(trail, base_evidence, base_observation)
+    evidence: list[Evidence] = [base_evidence]
+
+    reproduction = _run_test(
+        task.targeted_test,
+        working_root,
+        working_authority,
+        trail,
+    )
+    trail.append(
+        "test.executed",
+        {"phase": "reproduction", "passed": reproduction.facts["passed"]},
+    )
+    if reproduction.facts["timed_out"] or reproduction.facts["output_truncated"]:
+        return _WorkingOutcome(
+            tuple(evidence),
+            _direct_result(
+                ExecutionStatus.FAILED,
+                VerificationStatus.UNVERIFIED,
+                "The reproduction test did not produce a bounded result.",
+            ),
+        )
+    if reproduction.facts["passed"]:
+        return _WorkingOutcome(
+            tuple(evidence),
+            _direct_result(
+                ExecutionStatus.FAILED,
+                VerificationStatus.UNVERIFIED,
+                "The required pre-change behavioral failure was not reproduced.",
+            ),
+        )
+
+    files = _observe_allowed_files(working_root, task.allowed_paths)
+    if task.worker is not None:
+        attempt = task.worker.propose(task.goal, _repository_context(files))
+        if attempt.failure is not None:
+            return _WorkingOutcome(tuple(evidence), attempt.failure)
+        if attempt.proposal is None:
+            return _WorkingOutcome(
+                tuple(evidence),
+                _direct_result(
+                    ExecutionStatus.FAILED,
+                    VerificationStatus.UNVERIFIED,
+                    "The selected worker returned no proposal.",
+                ),
+            )
+        changes = validate_proposal(
+            attempt.proposal,
+            allowed_paths=task.allowed_paths,
+            files=files,
+        )
+        trail.append("worker.completed", {"proposal_count": len(changes)})
+    else:
+        changes = _validate_scripted_changes(
+            task.scripted_changes,
+            allowed_paths=task.allowed_paths,
+            files=files,
+        )
+    trail.append("proposal.validated", {"change_count": len(changes)})
+
+    if changes:
+        writer = ControlledFileWriter(
+            trusted_targets=tuple(working_root / item.relative_path for item in changes),
+            trusted_roots=(working_root,),
+            clock=SystemClock(),
+        )
+        broker = EffectBroker.with_capabilities(
+            {"filesystem.write": writer},
+            policy_gate=_AuditedPolicyGate(
+                RulePolicyGate(trusted_working_state_roots=(working_root,)),
+                trail,
+            ),
+        )
+        for change in changes:
+            target = working_root / change.relative_path
+            base_observation = _run_readback(
+                target,
+                working_root,
+                working_authority,
+                trail,
+            )
+            current_digest = base_observation.facts["content_sha256"]
+            trail.append(
+                "change.base_observed",
+                {
+                    "path": change.relative_path,
+                    "observation_id": base_observation.id,
+                    "content_sha256": current_digest,
+                },
+            )
+            if current_digest != change.base_sha256:
+                raise ValueError(f"stale base digest for {change.relative_path}")
+            receipt = broker.invoke(
+                "filesystem.write",
+                CapabilityRequest(
+                    "filesystem.write",
+                    str(target),
+                    {
+                        "content": change.replacement_text,
+                        "allowed_root": str(working_root),
+                        "account": None,
+                        "consequences_digest": _WRITE_CONSEQUENCES,
+                    },
+                ),
+                working_authority,
+            )
+            if receipt.observation is None:
+                return _WorkingOutcome(
+                    tuple(evidence),
+                    _direct_result(
+                        ExecutionStatus.FAILED,
+                        VerificationStatus.UNVERIFIED,
+                        "A validated change was denied before mutation.",
+                    ),
+                )
+            trail.append(
+                "change.applied",
+                {
+                    "path": change.relative_path,
+                    "content_sha256": receipt.observation.facts["content_sha256"],
+                },
+            )
+    targeted = _run_test(
+        task.targeted_test,
+        working_root,
+        working_authority,
+        trail,
+    )
+    regression = _run_test(
+        task.regression_test,
+        working_root,
+        working_authority,
+        trail,
+    )
+    trail.append(
+        "test.executed",
+        {"phase": "targeted", "passed": targeted.facts["passed"]},
+    )
+    trail.append(
+        "test.executed",
+        {"phase": "regression", "passed": regression.facts["passed"]},
+    )
+    if any(
+        observation.facts["timed_out"]
+        or observation.facts["output_truncated"]
+        for observation in (targeted, regression)
+    ):
+        return _WorkingOutcome(
+            tuple(evidence),
+            _direct_result(
+                ExecutionStatus.FAILED,
+                VerificationStatus.UNVERIFIED,
+                "A required post-change test did not produce bounded evidence.",
+            ),
+        )
+
+    final_readback = _run_change_set_readback(
+        task,
+        changes,
+        working_root,
+        working_authority,
+        trail,
+    )
+
+    diff_observation = _run_diff(working_root, working_authority, trail)
+    intended_paths = tuple(change.relative_path for change in changes)
+    scope = evaluate_diff_scope(diff_observation, intended_paths)
+    scoped_observation = replace(
+        diff_observation,
+        id=f"observation-{uuid4()}",
+        facts={**diff_observation.facts, "within_scope": scope.within_scope},
+    )
+    trail.append(
+        "diff.observed",
+        {
+            "changed_paths": list(scope.changed_paths),
+            "unexpected_paths": list(scope.unexpected_paths),
+            "binary_paths": list(scope.binary_paths),
+            "uninspectable_paths": list(scope.uninspectable_paths),
+            "within_scope": scope.within_scope,
+        },
+    )
+
+    final_items = (
+        (_evidence(spec, "applied-change", final_readback), final_readback),
+        (_evidence(spec, "diff-scope", scoped_observation), scoped_observation),
+        (_evidence(spec, "targeted-test", targeted), targeted),
+        (_evidence(spec, "regression-test", regression), regression),
+    )
+    for item, observation in final_items:
+        _record_evidence(trail, item, observation)
+        evidence.append(item)
+    return _WorkingOutcome(tuple(evidence), None)
+
+
+def _run_test(
+    command: TrustedTestCommand,
+    root: Path,
+    authority: AuthorityContext,
+    trail: _AuditTrail,
+) -> Observation:
+    capability = TrustedTestCapability(
+        command,
+        root,
+        BoundedProcessRunner(root),
+        SystemClock(),
+    )
+    broker = EffectBroker.with_capabilities(
+        {"shell.test": capability},
+        policy_gate=_AuditedPolicyGate(
+            RulePolicyGate(trusted_working_state_roots=(root,)),
+            trail,
+        ),
+    )
+    receipt = broker.invoke(
+        "shell.test",
+        CapabilityRequest("shell.test", str(root), {"command_id": command.id}),
+        authority,
+    )
+    if receipt.observation is None:
+        raise ValueError("trusted test execution was denied")
+    return receipt.observation
+
+
+def _run_diff(
+    root: Path,
+    authority: AuthorityContext,
+    trail: _AuditTrail,
+) -> Observation:
+    broker = EffectBroker.with_capabilities(
+        {"git.diff": GitDiffCapability(root, SystemClock())},
+        policy_gate=_AuditedPolicyGate(
+            RulePolicyGate(trusted_working_state_roots=(root,)),
+            trail,
+        ),
+    )
+    receipt = broker.invoke(
+        "git.diff",
+        CapabilityRequest("git.diff", str(root), {}),
+        authority,
+    )
+    if receipt.observation is None:
+        raise ValueError("Git diff observation was denied")
+    return receipt.observation
+
+
+def _run_readback(
+    target: Path,
+    root: Path,
+    authority: AuthorityContext,
+    trail: _AuditTrail,
+) -> Observation:
+    broker = EffectBroker.with_capabilities(
+        {
+            "filesystem.read": FileContentCapability(
+                target,
+                root,
+                SystemClock(),
+            )
+        },
+        policy_gate=_AuditedPolicyGate(
+            RulePolicyGate(trusted_working_state_roots=(root,)),
+            trail,
+        ),
+    )
+    receipt = broker.invoke(
+        "filesystem.read",
+        CapabilityRequest("filesystem.read", str(target), {}),
+        authority,
+    )
+    if receipt.observation is None:
+        raise ValueError("final filesystem readback was denied")
+    return receipt.observation
+
+
+def _run_change_set_readback(
+    task: CodingTask,
+    changes: tuple[CodeChange, ...],
+    root: Path,
+    authority: AuthorityContext,
+    trail: _AuditTrail,
+) -> Observation:
+    expected = {
+        change.relative_path: _sha256_text(change.replacement_text)
+        for change in changes
+    }
+    expected[task.expected_path] = task.expected_content_sha256
+    observations: list[Observation] = []
+    matches = bool(changes)
+    for relative_path in sorted(expected):
+        observation = _run_readback(
+            root / relative_path,
+            root,
+            authority,
+            trail,
+        )
+        observations.append(observation)
+        observed_digest = observation.facts["content_sha256"]
+        matches = matches and observed_digest == expected[relative_path]
+        trail.append(
+            "readback.observed",
+            {
+                "path": relative_path,
+                "observation_id": observation.id,
+                "content_sha256": observed_digest,
+            },
+        )
+
+    observed_at = max(item.observed_at for item in observations)
+    return Observation(
+        id=f"observation-{uuid4()}",
+        execution_id=task.authority.execution_id,
+        source=SourceRef(
+            locator=f"local-change-set://{root}",
+            authority="LOCAL_FILESYSTEM",
+            retrieved_at=observed_at,
+        ),
+        observed_at=observed_at,
+        facts={
+            "change_set_matches": matches,
+            "observed_paths": sorted(expected),
+            "component_observation_ids": [item.id for item in observations],
+        },
+        artifact_refs=tuple(
+            artifact
+            for observation in observations
+            for artifact in observation.artifact_refs
+        ),
+    )
+
+
+def _observe_allowed_files(
+    root: Path,
+    allowed_paths: tuple[str, ...],
+) -> tuple[RepositoryFile, ...]:
+    files: list[RepositoryFile] = []
+    for relative_path in allowed_paths:
+        candidate = PurePosixPath(relative_path)
+        if candidate.is_absolute() or ".." in candidate.parts:
+            raise ValueError(f"allowed path is not normalized: {relative_path}")
+        path = root / relative_path
+        content = path.read_text(encoding="utf-8")
+        files.append(RepositoryFile(relative_path, _sha256_text(content), content))
+    return tuple(files)
+
+
+def _validate_scripted_changes(
+    changes: tuple[CodeChange, ...],
+    *,
+    allowed_paths: tuple[str, ...],
+    files: tuple[RepositoryFile, ...],
+) -> tuple[CodeChange, ...]:
+    proposal = WorkerProposal(
+        candidate_spec=None,
+        proposed_steps=(),
+        capability_requests=tuple(
+            CapabilityRequest(
+                "filesystem.write",
+                change.relative_path,
+                {
+                    "content": change.replacement_text,
+                    "base_sha256": change.base_sha256,
+                },
+            )
+            for change in changes
+        ),
+    )
+    if not changes:
+        return ()
+    return validate_proposal(proposal, allowed_paths=allowed_paths, files=files)
+
+
+def _repository_context(files: tuple[RepositoryFile, ...]) -> str:
+    return "\n".join(
+        f"FILE {item.relative_path} SHA256 {item.sha256}\n{item.content}"
+        for item in files
+    )
+
+
+def _repository_observation(
+    execution_id: str,
+    snapshot: RepositorySnapshot,
+    facts: Mapping,
+) -> Observation:
+    observed_at = SystemClock().now()
+    return Observation(
+        id=f"observation-{uuid4()}",
+        execution_id=execution_id,
+        source=SourceRef(
+            locator=f"git-repository://{snapshot.root}",
+            authority="GIT_REPOSITORY",
+            retrieved_at=observed_at,
+        ),
+        observed_at=observed_at,
+        facts=facts,
+        artifact_refs=(
+            f"git:{snapshot.head}",
+            f"tree-sha256:{snapshot.tree_digest}",
+        ),
+    )
+
+
+def _evidence(
+    spec: ExecutionSpec,
+    criterion_id: str,
+    observation: Observation,
+) -> Evidence:
+    criterion = next(item for item in spec.success_criteria if item.id == criterion_id)
+    return evidence_from_observation(
+        criterion,
+        observation,
+        evidence_id=f"evidence-{observation.id}",
+        producer="verified-coding-workflow",
+        scope=spec.id,
+    )
+
+
+def _record_evidence(
+    trail: _AuditTrail,
+    item: Evidence,
+    observation: Observation,
+) -> None:
+    condition = item.observable_condition
+    trail.append(
+        "evidence.recorded",
+        {
+            "evidence_id": item.id,
+            "criterion_id": item.criterion_id,
+            "observation_id": observation.id,
+            "source_ref": observation.source.locator,
+            "source_authority": observation.source.authority,
+            "observed_at": observation.observed_at.isoformat(),
+            "facts": dict(observation.facts),
+            "artifact_refs": list(observation.artifact_refs),
+            "kind": item.kind.value,
+            "disposition": item.disposition.value,
+            "producer": item.producer,
+            "scope": item.scope,
+            "observable_condition": (
+                None
+                if condition is None
+                else {
+                    "source_kind": condition.source_kind,
+                    "fact_key": condition.fact_key,
+                    "operator": condition.operator,
+                    "expected_value": condition.expected_value,
+                }
+            ),
+        },
+    )
+
+
+def _direct_result(
+    execution: ExecutionStatus,
+    verification: VerificationStatus,
+    reason: str,
+) -> ExecutionResult:
+    return ExecutionResult(
+        execution_status=execution,
+        verification_status=verification,
+        result_card=ResultCard(
+            result=(
+                "Verification violated"
+                if verification is VerificationStatus.VIOLATED
+                else "Could not complete verified coding"
+            ),
+            reason=reason,
+            verification=verification.value,
+            impact="The requested coding outcome is not established.",
+            next_action="Review the failed invariant before continuing.",
+        ),
+        evidence_refs=(),
+    )
+
+
+def _record_result(
+    store: SqliteEventStore,
+    trail: _AuditTrail,
+    result: ExecutionResult,
+) -> None:
+    trail.append(
+        "verification.result",
+        {
+            "execution_status": result.execution_status.value,
+            "verification_status": result.verification_status.value,
+            "evidence_refs": list(result.evidence_refs),
+        },
+    )
+    store.save_snapshot(
+        ExecutionSnapshot(
+            trail.execution_id,
+            result.execution_status,
+            result.verification_status,
+            1,
+            1,
+        )
+    )
+
+
+def _finish(
+    store: SqliteEventStore,
+    trail: _AuditTrail,
+    result: ExecutionResult,
+) -> ExecutionResult:
+    _record_result(store, trail, result)
+    store.close()
+    return result
+
+
+def _sha256_text(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()

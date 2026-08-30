@@ -68,6 +68,15 @@ class GitWorktreeCapability:
     def _execute(self, request: CapabilityRequest) -> CapabilityReceipt:
         self._validate_request(request)
         self.invocation_count += 1
+        if self._destination.exists():
+            raise WorktreePreparationError(
+                "disposable worktree destination already exists"
+            )
+        self._working_state = WorkingState(
+            self._destination,
+            self._source.root,
+            self._source.head,
+        )
         result = self._git_command(
             self._source.root,
             (
@@ -82,11 +91,6 @@ class GitWorktreeCapability:
             raise WorktreePreparationError(
                 result.stderr.strip() or "git worktree add failed"
             )
-        self._working_state = WorkingState(
-            self._destination,
-            self._source.root,
-            self._source.head,
-        )
         observed_at = datetime.now(timezone.utc)
         observation = Observation(
             id=f"observation-{uuid4()}",
@@ -116,6 +120,22 @@ class GitWorktreeCapability:
             ("worktree", "remove", "--force", str(state.root)),
         )
         if result.returncode != 0:
+            registered = self._git_command(
+                state.source_repo,
+                ("worktree", "list", "--porcelain"),
+            )
+            marker = f"worktree {state.root}"
+            if (
+                not state.root.exists()
+                and registered.returncode == 0
+                and marker not in registered.stdout.splitlines()
+            ):
+                self._working_state = None
+                return WorktreeCleanup(
+                    True,
+                    None,
+                    "no partial disposable worktree remained",
+                )
             return WorktreeCleanup(
                 False,
                 str(state.root),

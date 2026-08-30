@@ -3,7 +3,9 @@ import unittest
 from datetime import UTC, datetime
 from pathlib import Path
 
-from pao.adapters.filesystem.observe import FileExistsCapability
+from pao.adapters.filesystem.observe import FileContentCapability, FileExistsCapability
+from pao.core.effect_broker import EffectBroker
+from pao.domain.authority import AuthorityContext
 from pao.domain.effect import CapabilityRequest, EffectCategory
 
 
@@ -58,6 +60,28 @@ class FileExistsCapabilityTest(unittest.TestCase):
 
         self.assertEqual(EffectCategory.OBSERVE, description.category)
         self.assertEqual(str(Path("/tmp/example").resolve()), description.target)
+
+    def test_denied_content_read_does_not_observe_missing_file_before_policy(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            target = root / "missing.txt"
+            broker = EffectBroker.with_capabilities(
+                {
+                    "filesystem.read": FileContentCapability(
+                        target,
+                        root,
+                        FixedClock(datetime(2026, 8, 30, tzinfo=UTC)),
+                    )
+                }
+            )
+
+            receipt = broker.invoke(
+                "filesystem.read",
+                CapabilityRequest("filesystem.read", str(target), {}),
+                AuthorityContext("denied-read", (), (), None),
+            )
+
+        self.assertIsNone(receipt.observation)
 
 
 if __name__ == "__main__":

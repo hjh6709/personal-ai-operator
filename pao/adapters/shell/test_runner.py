@@ -1,9 +1,22 @@
+import hashlib
 from dataclasses import dataclass
 from pathlib import Path
+from uuid import uuid4
 
-from pao.domain.process import ProcessLimits
+from pao.domain.process import BoundedProcessResult, ProcessLimits
+from pao.domain.effect import (
+    CapabilityReceipt,
+    CapabilityRequest,
+    EffectCategory,
+    EffectDescription,
+    Externality,
+    ResourceCost,
+    Reversibility,
+)
+from pao.domain.observation import Observation, SourceRef
 from pao.domain.result import ExecutionResult, ResultCard
 from pao.domain.status import ExecutionStatus, VerificationStatus
+from pao.ports.clock import Clock
 from pao.ports.process_runner import ProcessRunner
 
 
@@ -15,17 +28,88 @@ class TrustedTestCommand:
     max_output_bytes: int
 
 
+class TrustedTestCapability:
+    def __init__(
+        self,
+        command: TrustedTestCommand,
+        working_root: Path,
+        runner: ProcessRunner,
+        clock: Clock,
+    ) -> None:
+        self._command = command
+        self._working_root = working_root.resolve()
+        self._runner = runner
+        self._clock = clock
+
+    def describe_effect(self, request: CapabilityRequest) -> EffectDescription:
+        self._validate_request(request)
+        return EffectDescription(
+            operation="shell.test",
+            target=str(self._working_root),
+            category=EffectCategory.MUTATE,
+            reversibility=Reversibility.REVERSIBLE,
+            externality=Externality.WORKING_STATE,
+            sensitive_data=False,
+            resource_cost=ResourceCost(1.0),
+            payload_digest=_command_digest(self._command),
+            target_identity_digest=None,
+            consequences_digest="run-trusted-test",
+        )
+
+    def _execute(self, request: CapabilityRequest) -> CapabilityReceipt:
+        self._validate_request(request)
+        process = _execute_command(
+            self._command,
+            self._working_root,
+            self._runner,
+        )
+        observed_at = self._clock.now()
+        stdout_digest = hashlib.sha256(process.stdout.encode("utf-8")).hexdigest()
+        stderr_digest = hashlib.sha256(process.stderr.encode("utf-8")).hexdigest()
+        observation = Observation(
+            id=f"observation-{uuid4()}",
+            execution_id="",
+            source=SourceRef(
+                locator=f"trusted-test://{self._command.id}",
+                authority="TRUSTED_TEST",
+                retrieved_at=observed_at,
+            ),
+            observed_at=observed_at,
+            facts={
+                "command_id": self._command.id,
+                "passed": (
+                    process.exit_code == 0
+                    and not process.timed_out
+                    and not process.output_truncated
+                ),
+                "exit_code": process.exit_code,
+                "timed_out": process.timed_out,
+                "output_truncated": process.output_truncated,
+                "stdout_sha256": stdout_digest,
+                "stderr_sha256": stderr_digest,
+            },
+            artifact_refs=(
+                f"stdout-sha256:{stdout_digest}",
+                f"stderr-sha256:{stderr_digest}",
+            ),
+        )
+        return CapabilityReceipt("", False, observation)
+
+    def _validate_request(self, request: CapabilityRequest) -> None:
+        if request.operation != "shell.test":
+            raise ValueError("request operation must be shell.test")
+        if Path(request.target).resolve() != self._working_root:
+            raise ValueError("request cannot replace the trusted test working root")
+        if dict(request.payload) != {"command_id": self._command.id}:
+            raise ValueError("request must select the configured trusted test")
+
+
 def run_trusted_test(
     command: TrustedTestCommand,
     working_root: Path,
     runner: ProcessRunner,
 ) -> ExecutionResult:
-    process = runner.run(
-        command.argv,
-        working_root,
-        {},
-        ProcessLimits(command.wall_seconds, command.max_output_bytes),
-    )
+    process = _execute_command(command, working_root, runner)
     if process.timed_out:
         return _failed_unverified(
             f"Trusted test command {command.id} timed out before producing evidence."
@@ -64,4 +148,22 @@ def _failed_unverified(reason: str) -> ExecutionResult:
             next_action="Review the process failure before retrying.",
         ),
         evidence_refs=(),
+    )
+
+
+def _command_digest(command: TrustedTestCommand) -> str:
+    material = "\0".join((command.id, *command.argv))
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+def _execute_command(
+    command: TrustedTestCommand,
+    working_root: Path,
+    runner: ProcessRunner,
+) -> BoundedProcessResult:
+    return runner.run(
+        command.argv,
+        working_root,
+        {},
+        ProcessLimits(command.wall_seconds, command.max_output_bytes),
     )
