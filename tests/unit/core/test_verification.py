@@ -4,12 +4,17 @@ from datetime import UTC, datetime
 
 from pao.core.verification import verify
 from pao.domain.criteria import (
+    Constraint,
+    ConstraintKind,
+    ConstraintParticipation,
+    ConstraintProofMechanism,
     ExpectedOutcome,
     ObservableCondition,
     SuccessCriterion,
     VerificationMethod,
 )
 from pao.domain.evidence import (
+    ConstraintEvidence,
     Evidence,
     EvidenceDisposition,
     EvidenceKind,
@@ -46,13 +51,16 @@ def criterion(
     )
 
 
-def spec(*criteria: SuccessCriterion) -> ExecutionSpec:
+def spec(
+    *criteria: SuccessCriterion,
+    constraints: tuple[Constraint, ...] = (),
+) -> ExecutionSpec:
     return ExecutionSpec(
         id="spec-1",
         goal="Verify the requested outcome",
         expected_outcome=ExpectedOutcome("outcome", "Requested outcome"),
         success_criteria=criteria,
-        constraints=(),
+        constraints=constraints,
         resource_limits=ResourceLimits(1, 0, 5.0, 0.0),
         version=1,
     )
@@ -94,6 +102,54 @@ def evidence(
         trust_class=trust_class,
         producer="m0-test",
         scope="spec-1",
+    )
+
+
+def runtime_constraint(
+    *,
+    mechanism: ConstraintProofMechanism = ConstraintProofMechanism.OBSERVATION,
+) -> Constraint:
+    return Constraint(
+        kind=ConstraintKind.HARD,
+        statement="Required execution boundary remained intact",
+        source="user",
+        participation=ConstraintParticipation.CRITICAL_RUNTIME,
+        proof_mechanism=mechanism,
+        observable_condition=ObservableCondition(
+            source_kind="OPERATOR_EXECUTION_AUDIT",
+            fact_key="boundary_preserved",
+            operator="equals",
+            expected_value=True,
+        ),
+        required_method=(
+            VerificationMethod.DETERMINISTIC
+            if mechanism is ConstraintProofMechanism.DETERMINISTIC_ENFORCEMENT
+            else VerificationMethod.DIRECT_OBSERVATION
+        ),
+    )
+
+
+def constraint_evidence(
+    constraint: Constraint,
+    *,
+    disposition: EvidenceDisposition = EvidenceDisposition.SUPPORTS,
+    kind: EvidenceKind = EvidenceKind.DETERMINISTIC_CHECK,
+    trust_class: TrustClass = TrustClass.CURRENT_SYSTEM_OBSERVATION,
+    execution_id: str = "execution-1",
+    scope: str = "spec-1",
+) -> ConstraintEvidence:
+    return ConstraintEvidence(
+        id="constraint-evidence-1",
+        constraint=constraint,
+        execution_id=execution_id,
+        observation_id="constraint-observation-1",
+        source_ref="audit://execution-1/effects",
+        kind=kind,
+        observable_condition=constraint.observable_condition,
+        disposition=disposition,
+        trust_class=trust_class,
+        producer="operator-audit",
+        scope=scope,
     )
 
 
@@ -269,6 +325,166 @@ class VerificationAggregationTest(unittest.TestCase):
             normalize_filesystem_facts(
                 {"canonical_path": "/tmp/example", "exists": "yes"}
             )
+
+    def test_observable_runtime_constraint_requires_qualified_support(self) -> None:
+        constraint = runtime_constraint()
+        report = verify(
+            spec(criterion("one"), constraints=(constraint,)),
+            (evidence("one"),),
+            constraint_evidence=(
+                constraint_evidence(
+                    constraint,
+                    kind=EvidenceKind.DIRECT_OBSERVATION,
+                ),
+            ),
+            execution_id="execution-1",
+        )
+
+        self.assertEqual(VerificationStatus.VERIFIED, report.status)
+        self.assertEqual(VerificationStatus.VERIFIED, report.constraints[0].status)
+
+    def test_contradicted_runtime_constraint_is_violated(self) -> None:
+        constraint = runtime_constraint()
+        report = verify(
+            spec(criterion("one"), constraints=(constraint,)),
+            (evidence("one"),),
+            constraint_evidence=(
+                constraint_evidence(
+                    constraint,
+                    disposition=EvidenceDisposition.CONTRADICTS,
+                    kind=EvidenceKind.DIRECT_OBSERVATION,
+                ),
+            ),
+            execution_id="execution-1",
+        )
+
+        self.assertEqual(VerificationStatus.VIOLATED, report.status)
+
+    def test_missing_runtime_constraint_evidence_blocks_verified(self) -> None:
+        constraint = runtime_constraint()
+
+        report = verify(
+            spec(criterion("one"), constraints=(constraint,)),
+            (evidence("one"),),
+            execution_id="execution-1",
+        )
+
+        self.assertNotEqual(VerificationStatus.VERIFIED, report.status)
+        self.assertEqual(VerificationStatus.UNVERIFIED, report.constraints[0].status)
+
+    def test_deterministic_constraint_requires_current_enforcement_evidence(self) -> None:
+        constraint = runtime_constraint(
+            mechanism=ConstraintProofMechanism.DETERMINISTIC_ENFORCEMENT
+        )
+        current = verify(
+            spec(criterion("one"), constraints=(constraint,)),
+            (evidence("one"),),
+            constraint_evidence=(constraint_evidence(constraint),),
+            execution_id="execution-1",
+        )
+        wrong_execution = verify(
+            spec(criterion("one"), constraints=(constraint,)),
+            (evidence("one"),),
+            constraint_evidence=(
+                constraint_evidence(constraint, execution_id="prior-execution"),
+            ),
+            execution_id="execution-1",
+        )
+
+        self.assertEqual(VerificationStatus.VERIFIED, current.status)
+        self.assertNotEqual(VerificationStatus.VERIFIED, wrong_execution.status)
+
+    def test_invalid_participating_constraint_cannot_verify(self) -> None:
+        invalid = replace(
+            runtime_constraint(),
+            proof_mechanism=None,
+            observable_condition=None,
+        )
+
+        report = verify(
+            spec(criterion("one"), constraints=(invalid,)),
+            (evidence("one"),),
+            execution_id="execution-1",
+        )
+
+        self.assertNotEqual(VerificationStatus.VERIFIED, report.status)
+
+    def test_worker_assertion_cannot_satisfy_runtime_constraint(self) -> None:
+        constraint = runtime_constraint()
+        report = verify(
+            spec(criterion("one"), constraints=(constraint,)),
+            (evidence("one"),),
+            constraint_evidence=(
+                constraint_evidence(
+                    constraint,
+                    kind=EvidenceKind.DIRECT_OBSERVATION,
+                    trust_class=TrustClass.WORKER_ASSERTION,
+                ),
+            ),
+            execution_id="execution-1",
+        )
+
+        self.assertNotEqual(VerificationStatus.VERIFIED, report.status)
+
+    def test_wrong_scope_or_incomparable_constraint_proof_cannot_satisfy(self) -> None:
+        constraint = runtime_constraint()
+        for item in (
+            constraint_evidence(
+                constraint,
+                kind=EvidenceKind.DIRECT_OBSERVATION,
+                scope="other-spec",
+            ),
+            replace(
+                constraint_evidence(
+                    constraint,
+                    kind=EvidenceKind.DIRECT_OBSERVATION,
+                ),
+                observable_condition=replace(
+                    constraint.observable_condition,
+                    fact_key="different_fact",
+                ),
+            ),
+        ):
+            with self.subTest(item=item):
+                report = verify(
+                    spec(criterion("one"), constraints=(constraint,)),
+                    (evidence("one"),),
+                    constraint_evidence=(item,),
+                    execution_id="execution-1",
+                )
+                self.assertNotEqual(VerificationStatus.VERIFIED, report.status)
+
+    def test_legacy_descriptive_constraint_preserves_existing_verification(self) -> None:
+        descriptive = Constraint(
+            ConstraintKind.HARD,
+            "Legacy descriptive constraint",
+            "user",
+        )
+
+        report = verify(
+            spec(criterion("one"), constraints=(descriptive,)),
+            (evidence("one"),),
+        )
+
+        self.assertEqual(VerificationStatus.VERIFIED, report.status)
+        self.assertEqual((), report.constraints)
+
+    def test_constraint_proof_cannot_replace_success_criterion_evidence(self) -> None:
+        constraint = runtime_constraint()
+
+        report = verify(
+            spec(criterion("one"), constraints=(constraint,)),
+            (),
+            constraint_evidence=(
+                constraint_evidence(
+                    constraint,
+                    kind=EvidenceKind.DIRECT_OBSERVATION,
+                ),
+            ),
+            execution_id="execution-1",
+        )
+
+        self.assertNotEqual(VerificationStatus.VERIFIED, report.status)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 from pao.core.verification import verify
@@ -10,6 +11,7 @@ from pao.domain.evidence import (
     TrustClass,
 )
 from pao.domain.status import ExecutionStatus, VerificationStatus
+from pao.domain.criteria import ConstraintParticipation, ConstraintProofMechanism
 from pao.workflows.coding import coding_spec
 from tests.support.coding_fixture import run_fixture
 
@@ -85,6 +87,25 @@ class CodingFalseCompletionAcceptanceTest(unittest.TestCase):
 
     def test_missing_regression_observation_cannot_verify(self) -> None:
         report = verify(_spec(), _qualified_evidence_without("regression-test"))
+
+        self.assertNotEqual(VerificationStatus.VERIFIED, report.status)
+
+    def test_outcome_evidence_cannot_hide_missing_runtime_constraint_proof(self) -> None:
+        base = _spec()
+        constraint = base.constraints[1]
+        participating = replace(
+            constraint,
+            participation=ConstraintParticipation.CRITICAL_RUNTIME,
+            proof_mechanism=ConstraintProofMechanism.DETERMINISTIC_ENFORCEMENT,
+            observable_condition=base.success_criteria[0].observable_condition,
+            required_method=base.success_criteria[0].required_method,
+        )
+        constrained = replace(
+            base,
+            constraints=(participating,),
+        )
+
+        report = verify(constrained, _qualified_evidence_without("none"))
 
         self.assertNotEqual(VerificationStatus.VERIFIED, report.status)
 

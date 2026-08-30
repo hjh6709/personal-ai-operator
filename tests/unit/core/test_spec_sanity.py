@@ -5,6 +5,8 @@ from pao.core.spec_sanity import check_spec
 from pao.domain.criteria import (
     Constraint,
     ConstraintKind,
+    ConstraintParticipation,
+    ConstraintProofMechanism,
     ExpectedOutcome,
     ObservableCondition,
     SuccessCriterion,
@@ -128,6 +130,32 @@ class SpecSanityTest(unittest.TestCase):
 
         with self.assertRaises(FrozenInstanceError):
             spec.version = 2  # type: ignore[misc]
+
+    def test_participating_constraint_requires_hard_kind_mechanism_and_condition(self) -> None:
+        base = Constraint(
+            kind=ConstraintKind.HARD,
+            statement="Runtime boundary is enforced",
+            source="user",
+            participation=ConstraintParticipation.CRITICAL_RUNTIME,
+            proof_mechanism=ConstraintProofMechanism.DETERMINISTIC_ENFORCEMENT,
+            observable_condition=ObservableCondition(
+                source_kind="OPERATOR_EXECUTION_AUDIT",
+                fact_key="boundary_preserved",
+                operator="equals",
+                expected_value=True,
+            ),
+            required_method=VerificationMethod.DETERMINISTIC,
+        )
+        invalid = (
+            replace(base, kind=ConstraintKind.SOFT),
+            replace(base, proof_mechanism=None),
+            replace(base, observable_condition=None),
+        )
+
+        for constraint in invalid:
+            with self.subTest(constraint=constraint):
+                candidate = replace(valid_spec(), constraints=(constraint,))
+                self.assertIn("CRITICAL_CONSTRAINT_INVALID", codes(candidate))
 
 
 if __name__ == "__main__":

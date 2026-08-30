@@ -21,13 +21,23 @@ def present_result(
         for item in report.criteria
         if item.status is VerificationStatus.UNVERIFIED
     )
+    failed_constraints = tuple(
+        item.constraint.statement
+        for item in report.constraints
+        if item.status is VerificationStatus.VIOLATED
+    )
+    unsupported_constraints = tuple(
+        item.constraint.statement
+        for item in report.constraints
+        if item.status is VerificationStatus.UNVERIFIED
+    )
 
     if report.status is VerificationStatus.VIOLATED:
         result = "Verification violated"
-        reason = "Contradicted critical criteria: " + _names_or_unknown(
-            failed_criteria
+        reason = "Contradicted critical requirements: " + _names_or_unknown(
+            failed_criteria + failed_constraints
         )
-        impact = "The observed outcome conflicts with required criteria."
+        impact = "The observed execution conflicts with a critical requirement."
         next_action = "Resolve the contradiction before claiming completion."
     elif execution_status is ExecutionStatus.WAITING:
         result = "User decision required"
@@ -42,7 +52,7 @@ def present_result(
     elif execution_status is ExecutionStatus.COMPLETED:
         result, reason, impact, next_action = _completed_copy(
             report.status,
-            unsupported_criteria,
+            unsupported_criteria + unsupported_constraints,
         )
     elif execution_status is ExecutionStatus.RUNNING:
         result = "Execution in progress"
@@ -72,14 +82,14 @@ def _completed_copy(
     if status is VerificationStatus.VERIFIED:
         return (
             "Completed and verified",
-            "Every critical criterion has sufficient outcome evidence.",
+            "Every critical criterion and participating constraint has sufficient evidence.",
             "Planned work stopped with the required outcome verified.",
             None,
         )
     if status is VerificationStatus.PARTIAL:
         return (
             "Completed, but only partially verified",
-            "Unsupported critical criteria: "
+            "Unsupported critical requirements: "
             + _names_or_unknown(unsupported_criteria),
             "Some critical outcomes remain uncertain.",
             "Collect evidence for the unsupported critical criteria.",
@@ -108,6 +118,13 @@ def _evidence_trace(report: VerificationReport) -> tuple[str, ...]:
     trace: list[str] = []
     for criterion in report.criteria:
         for evidence_id in criterion.evidence_ids:
+            if evidence_id not in seen:
+                seen.add(evidence_id)
+                trace.append(evidence_id)
+                if len(trace) == _MAX_TRACE_ITEMS:
+                    return tuple(trace)
+    for constraint in report.constraints:
+        for evidence_id in constraint.evidence_ids:
             if evidence_id not in seen:
                 seen.add(evidence_id)
                 trace.append(evidence_id)

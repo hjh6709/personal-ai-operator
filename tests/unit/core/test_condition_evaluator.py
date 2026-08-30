@@ -3,11 +3,16 @@ from dataclasses import replace
 from datetime import UTC, datetime
 
 from pao.core.condition_evaluator import (
+    constraint_evidence_from_observation,
     evaluate_condition,
     evidence_from_observation,
 )
 from pao.core.verification import verify
 from pao.domain.criteria import (
+    Constraint,
+    ConstraintKind,
+    ConstraintParticipation,
+    ConstraintProofMechanism,
     ExpectedOutcome,
     ObservableCondition,
     SuccessCriterion,
@@ -163,6 +168,43 @@ class ConditionEvaluatorTest(unittest.TestCase):
         report = verify(execution_spec(), (forged_link,))
 
         self.assertEqual(VerificationStatus.UNVERIFIED, report.status)
+
+    def test_constraint_evidence_provenance_is_derived_from_one_observation(self) -> None:
+        observed = replace(
+            observation(),
+            source=replace(
+                observation().source,
+                authority="OPERATOR_EXECUTION_AUDIT",
+            ),
+            facts={"boundary_preserved": True},
+        )
+        constraint = Constraint(
+            kind=ConstraintKind.HARD,
+            statement="Boundary remains intact",
+            source="user",
+            participation=ConstraintParticipation.CRITICAL_RUNTIME,
+            proof_mechanism=ConstraintProofMechanism.DETERMINISTIC_ENFORCEMENT,
+            observable_condition=ObservableCondition(
+                source_kind="OPERATOR_EXECUTION_AUDIT",
+                fact_key="boundary_preserved",
+                operator="equals",
+                expected_value=True,
+            ),
+            required_method=VerificationMethod.DETERMINISTIC,
+        )
+
+        item = constraint_evidence_from_observation(
+            constraint,
+            observed,
+            evidence_id="constraint-evidence-1",
+            producer="operator-audit",
+            scope="spec-1",
+        )
+
+        self.assertEqual(observed.execution_id, item.execution_id)
+        self.assertEqual(observed.id, item.observation_id)
+        self.assertEqual(observed.source.locator, item.source_ref)
+        self.assertEqual(EvidenceDisposition.SUPPORTS, item.disposition)
 
 
 if __name__ == "__main__":

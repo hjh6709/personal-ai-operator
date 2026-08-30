@@ -1,6 +1,10 @@
 from dataclasses import dataclass
 
-from pao.domain.criteria import ConstraintKind
+from pao.domain.criteria import (
+    ConstraintKind,
+    ConstraintParticipation,
+    ConstraintProofMechanism,
+)
 from pao.domain.execution import ExecutionSpec
 
 
@@ -36,6 +40,25 @@ def check_spec(
                 SpecFinding(
                     "CRITERION_OUTCOME_REF_INVALID",
                     f"Criterion {criterion.id!r} references an unknown outcome.",
+                    True,
+                )
+            )
+
+    for constraint in candidate.constraints:
+        if constraint.participation is ConstraintParticipation.CRITICAL_RUNTIME and (
+            constraint.kind is not ConstraintKind.HARD
+            or constraint.proof_mechanism
+            not in {
+                ConstraintProofMechanism.DETERMINISTIC_ENFORCEMENT,
+                ConstraintProofMechanism.OBSERVATION,
+            }
+            or constraint.observable_condition is None
+        ):
+            findings.append(
+                SpecFinding(
+                    "CRITICAL_CONSTRAINT_INVALID",
+                    "A participating critical runtime constraint must be hard and "
+                    "declare a proof mechanism and observable condition.",
                     True,
                 )
             )

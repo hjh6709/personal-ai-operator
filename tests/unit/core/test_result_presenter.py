@@ -1,7 +1,12 @@
 import unittest
 
 from pao.core.result_presenter import present_result
-from pao.domain.evidence import CriterionVerification, VerificationReport
+from pao.domain.criteria import Constraint, ConstraintKind
+from pao.domain.evidence import (
+    ConstraintVerification,
+    CriterionVerification,
+    VerificationReport,
+)
 from pao.domain.status import ExecutionStatus, VerificationStatus
 
 
@@ -10,6 +15,7 @@ def report(
     *,
     criterion_status: VerificationStatus | None = None,
     evidence_ids: tuple[str, ...] = (),
+    constraint_status: VerificationStatus | None = None,
 ) -> VerificationReport:
     criteria = ()
     if criterion_status is not None:
@@ -20,10 +26,24 @@ def report(
                 evidence_ids=evidence_ids,
             ),
         )
+    constraints = ()
+    if constraint_status is not None:
+        constraints = (
+            ConstraintVerification(
+                constraint=Constraint(
+                    ConstraintKind.HARD,
+                    "Zero paid cost is preserved",
+                    "user",
+                ),
+                status=constraint_status,
+                evidence_ids=("constraint-evidence",),
+            ),
+        )
     return VerificationReport(
         status=status,
         criteria=criteria,
         unresolved_uncertainty=(),
+        constraints=constraints,
     )
 
 
@@ -77,6 +97,18 @@ class ResultPresenterTest(unittest.TestCase):
         )
 
         self.assertIn("critical-file-exists", card.reason)
+        self.assertNotIn("success", card.result.lower())
+
+    def test_violated_result_names_failed_runtime_constraint(self) -> None:
+        card = present_result(
+            ExecutionStatus.COMPLETED,
+            report(
+                VerificationStatus.VIOLATED,
+                constraint_status=VerificationStatus.VIOLATED,
+            ),
+        )
+
+        self.assertIn("Zero paid cost is preserved", card.reason)
         self.assertNotIn("success", card.result.lower())
 
     def test_waiting_result_requests_user_decision(self) -> None:

@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from enum import Enum
 
-from pao.domain.criteria import ObservableCondition
+from pao.domain.criteria import Constraint, ObservableCondition
 from pao.domain.status import VerificationStatus
 
 
@@ -42,8 +42,30 @@ class Evidence:
 
 
 @dataclass(frozen=True)
+class ConstraintEvidence:
+    id: str
+    constraint: Constraint
+    execution_id: str
+    observation_id: str
+    source_ref: str
+    kind: EvidenceKind
+    observable_condition: ObservableCondition | None
+    disposition: EvidenceDisposition
+    trust_class: TrustClass
+    producer: str
+    scope: str
+
+
+@dataclass(frozen=True)
 class CriterionVerification:
     criterion_id: str
+    status: VerificationStatus
+    evidence_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ConstraintVerification:
+    constraint: Constraint
     status: VerificationStatus
     evidence_ids: tuple[str, ...]
 
@@ -53,3 +75,4 @@ class VerificationReport:
     status: VerificationStatus
     criteria: tuple[CriterionVerification, ...]
     unresolved_uncertainty: tuple[str, ...]
+    constraints: tuple[ConstraintVerification, ...] = ()

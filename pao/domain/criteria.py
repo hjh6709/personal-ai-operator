@@ -19,11 +19,25 @@ class ConstraintKind(Enum):
     OPTIMIZATION = "optimization"
 
 
+class ConstraintParticipation(Enum):
+    DESCRIPTIVE = "descriptive"
+    CRITICAL_RUNTIME = "critical_runtime"
+
+
+class ConstraintProofMechanism(Enum):
+    DETERMINISTIC_ENFORCEMENT = "deterministic_enforcement"
+    OBSERVATION = "observation"
+
+
 @dataclass(frozen=True)
 class Constraint:
     kind: ConstraintKind
     statement: str
     source: str
+    participation: ConstraintParticipation = ConstraintParticipation.DESCRIPTIVE
+    proof_mechanism: ConstraintProofMechanism | None = None
+    observable_condition: "ObservableCondition | None" = None
+    required_method: VerificationMethod = VerificationMethod.DETERMINISTIC
 
 
 @dataclass(frozen=True)
