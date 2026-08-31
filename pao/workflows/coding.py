@@ -54,7 +54,7 @@ from pao.domain.effect import (
     PolicyDecision,
     PolicyOutcome,
 )
-from pao.domain.evidence import ConstraintEvidence, Evidence
+from pao.domain.evidence import Evidence, VerificationReport
 from pao.domain.execution import ExecutionSpec, ResourceLimits
 from pao.domain.observation import Observation, SourceRef
 from pao.domain.plan import ExecutionEvent, ExecutionSnapshot, WorkerProposal
@@ -113,6 +113,10 @@ class _AuditTrail:
         self._execution_id = execution_id
         self._sequence = 0
         self._allowed_effects: list[EffectDescription] = []
+        self._policy_refs: dict[str, list[str]] = {}
+        self._policy_effects: dict[str, EffectDescription] = {}
+        self._cleanup_payload: Mapping | None = None
+        self._readback_paths: list[str] = []
 
     @property
     def execution_id(self) -> str:
@@ -134,18 +138,45 @@ class _AuditTrail:
         effect: EffectRequest,
         decision: PolicyDecision,
     ) -> None:
-        self.append(
-            "policy.decided",
-            {
-                "invocation_id": effect.invocation_id,
-                "operation": effect.description.operation,
-                "target": effect.description.target,
-                "outcome": decision.outcome.value,
-                "reason_code": decision.reason_code,
-            },
-        )
+        operation = effect.description.operation
+        self._policy_refs.setdefault(operation, []).append(effect.invocation_id)
+        self._policy_effects[operation] = effect.description
         if decision.outcome is PolicyOutcome.ALLOW:
             self._allowed_effects.append(effect.description)
+
+    def policy_ref(self, operation: str) -> str:
+        references = self._policy_refs.get(operation, ())
+        if not references:
+            raise RuntimeError(f"missing policy reference for {operation}")
+        return references[-1]
+
+    def policy_refs(self, operation: str) -> tuple[str, ...]:
+        return tuple(self._policy_refs.get(operation, ()))
+
+    def effect_description(self, operation: str) -> EffectDescription:
+        try:
+            return self._policy_effects[operation]
+        except KeyError as error:
+            raise RuntimeError(f"missing effect description for {operation}") from error
+
+    def record_cleanup(self, succeeded: bool, retained_path: str | None) -> None:
+        payload = {
+            "succeeded": succeeded,
+            "policy_decision_ref": self.policy_ref("git.worktree.create"),
+        }
+        if retained_path is not None:
+            payload["retained_path"] = retained_path
+        self._cleanup_payload = payload
+
+    def append_cleanup(self) -> None:
+        if self._cleanup_payload is not None:
+            self.append("worktree.cleaned", self._cleanup_payload)
+
+    def record_readback(self, relative_path: str) -> None:
+        self._readback_paths.append(relative_path)
+
+    def readback_paths(self) -> tuple[str, ...]:
+        return tuple(self._readback_paths)
 
     def enforcement_observation(self) -> Observation:
         observed_at = SystemClock().now()
@@ -407,7 +438,6 @@ def run_verified_coding(
 def run_coding(task: CodingTask) -> ExecutionResult:
     store = SqliteEventStore(task.event_database)
     trail = _AuditTrail(store, task.authority.execution_id)
-    trail.append("coding.started", {"goal_sha256": _sha256_text(task.goal)})
     try:
         source_before = _inspect_repository(
             task.repository,
@@ -432,7 +462,13 @@ def run_coding(task: CodingTask) -> ExecutionResult:
         raise ValueError("coding specification is structurally invalid")
     trail.append(
         "repository.inspected",
-        {"head": source_before.head, "tree_sha256": source_before.tree_digest},
+        {
+            "repository_ref": f"git-repository://{source_before.root}",
+            "base_revision": source_before.head,
+            "status_sha256": _sha256_text(source_before.status),
+            "tree_sha256": source_before.tree_digest,
+            "policy_decision_ref": trail.policy_ref("git.repository.inspect"),
+        },
     )
     store.save_snapshot(
         ExecutionSnapshot(
@@ -467,13 +503,7 @@ def run_coding(task: CodingTask) -> ExecutionResult:
         )
     except Exception as error:
         cleanup = worktree_capability.cleanup()
-        trail.append(
-            "working_state.cleaned",
-            {
-                "succeeded": cleanup.succeeded,
-                "retained_path": cleanup.retained_path,
-            },
-        )
+        trail.record_cleanup(cleanup.succeeded, cleanup.retained_path)
         result = _direct_result(
             ExecutionStatus.FAILED,
             (
@@ -492,8 +522,12 @@ def run_coding(task: CodingTask) -> ExecutionResult:
         )
         return _finish(store, trail, result)
     trail.append(
-        "working_state.prepared",
-        {"root": str(task.worktree.resolve()), "base_head": source_before.head},
+        "worktree.created",
+        {
+            "worktree_ref": f"git-worktree://{task.worktree.resolve()}",
+            "base_revision": source_before.head,
+            "policy_decision_ref": worktree_receipt.invocation_id,
+        },
     )
 
     try:
@@ -510,13 +544,7 @@ def run_coding(task: CodingTask) -> ExecutionResult:
             )
     finally:
         cleanup = worktree_capability.cleanup()
-        trail.append(
-            "working_state.cleaned",
-            {
-                "succeeded": cleanup.succeeded,
-                "retained_path": cleanup.retained_path,
-            },
-        )
+        trail.record_cleanup(cleanup.succeeded, cleanup.retained_path)
     if not cleanup.succeeded:
         result = _direct_result(
             ExecutionStatus.FAILED,
@@ -535,6 +563,20 @@ def run_coding(task: CodingTask) -> ExecutionResult:
     except RepositoryRejected:
         source_after = None
         preserved = False
+    trail.append(
+        "original_tree.observed",
+        {
+            "repository_ref": f"git-repository://{source_before.root}",
+            "before_head": source_before.head,
+            "after_head": None if source_after is None else source_after.head,
+            "before_tree_sha256": source_before.tree_digest,
+            "after_tree_sha256": (
+                None if source_after is None else source_after.tree_digest
+            ),
+            "preserved": preserved,
+            "policy_decision_ref": trail.policy_ref("git.repository.inspect"),
+        },
+    )
     if not preserved:
         result = _direct_result(
             ExecutionStatus.FAILED,
@@ -552,7 +594,6 @@ def run_coding(task: CodingTask) -> ExecutionResult:
         {"preserved": True},
     )
     preservation_evidence = _evidence(spec, "original-checkout", preservation)
-    _record_evidence(trail, preservation_evidence, preservation)
     evidence = outcome.evidence + (preservation_evidence,)
     enforcement_observation = trail.enforcement_observation()
     constraint_evidence = tuple(
@@ -566,8 +607,6 @@ def run_coding(task: CodingTask) -> ExecutionResult:
         for index, constraint in enumerate(spec.constraints, start=1)
         if constraint.participation is ConstraintParticipation.CRITICAL_RUNTIME
     )
-    for item in constraint_evidence:
-        _record_constraint_evidence(trail, item)
     report = verify(
         spec,
         evidence,
@@ -585,7 +624,7 @@ def run_coding(task: CodingTask) -> ExecutionResult:
         evidence_refs=tuple(item.id for item in evidence)
         + tuple(item.id for item in constraint_evidence),
     )
-    return _finish(store, trail, result)
+    return _finish(store, trail, result, report=report)
 
 
 def _run_in_worktree(
@@ -602,7 +641,6 @@ def _run_in_worktree(
         {"head": source_before.head},
     )
     base_evidence = _evidence(spec, "repository-base", base_observation)
-    _record_evidence(trail, base_evidence, base_observation)
     evidence: list[Evidence] = [base_evidence]
 
     reproduction = _run_test(
@@ -610,10 +648,7 @@ def _run_in_worktree(
         working_root,
         working_authority,
         trail,
-    )
-    trail.append(
-        "test.executed",
-        {"phase": "reproduction", "passed": reproduction.facts["passed"]},
+        phase="reproduction",
     )
     if reproduction.facts["timed_out"] or reproduction.facts["output_truncated"]:
         return _WorkingOutcome(
@@ -673,14 +708,17 @@ def _run_in_worktree(
                 ),
             )
         trail.append(
-            "model.observed",
+            "worker.started",
             {
                 "provider_id": model_receipt.observation.facts["provider_id"],
                 "provider_version": model_receipt.observation.facts[
                     "provider_version"
                 ],
                 "attempt": model_receipt.observation.facts["attempt"],
-                "status": model_receipt.observation.facts["status"],
+                "policy_decision_ref": model_receipt.invocation_id,
+                "context_policy_decision_ref": trail.policy_ref(
+                    "filesystem.repository_context_read"
+                ),
             },
         )
         attempt = task.worker.parse_observation(model_receipt.observation)
@@ -700,15 +738,16 @@ def _run_in_worktree(
             allowed_paths=task.allowed_paths,
             files=files,
         )
-        trail.append("worker.completed", {"proposal_count": len(changes)})
+        trail.append(
+            "worker.proposal_received",
+            _proposal_event_payload(changes),
+        )
     else:
         changes = _validate_scripted_changes(
             task.scripted_changes,
             allowed_paths=task.allowed_paths,
             files=files,
         )
-    trail.append("proposal.validated", {"change_count": len(changes)})
-
     if changes:
         writer = ControlledFileWriter(
             trusted_targets=tuple(working_root / item.relative_path for item in changes),
@@ -731,14 +770,6 @@ def _run_in_worktree(
                 trail,
             )
             current_digest = base_observation.facts["content_sha256"]
-            trail.append(
-                "change.base_observed",
-                {
-                    "path": change.relative_path,
-                    "observation_id": base_observation.id,
-                    "content_sha256": current_digest,
-                },
-            )
             if current_digest != change.base_sha256:
                 raise ValueError(f"stale base digest for {change.relative_path}")
             receipt = broker.invoke(
@@ -768,7 +799,10 @@ def _run_in_worktree(
                 "change.applied",
                 {
                     "path": change.relative_path,
-                    "content_sha256": receipt.observation.facts["content_sha256"],
+                    "before_sha256": current_digest,
+                    "after_sha256": receipt.observation.facts["content_sha256"],
+                    "read_policy_decision_ref": trail.policy_ref("filesystem.read"),
+                    "policy_decision_ref": receipt.invocation_id,
                 },
             )
     targeted = _run_test(
@@ -776,20 +810,14 @@ def _run_in_worktree(
         working_root,
         working_authority,
         trail,
+        phase="targeted",
     )
     regression = _run_test(
         task.regression_test,
         working_root,
         working_authority,
         trail,
-    )
-    trail.append(
-        "test.executed",
-        {"phase": "targeted", "passed": targeted.facts["passed"]},
-    )
-    trail.append(
-        "test.executed",
-        {"phase": "regression", "passed": regression.facts["passed"]},
+        phase="regression",
     )
     if any(
         observation.facts["timed_out"]
@@ -829,6 +857,8 @@ def _run_in_worktree(
             "binary_paths": list(scope.binary_paths),
             "uninspectable_paths": list(scope.uninspectable_paths),
             "within_scope": scope.within_scope,
+            "diff_sha256": scoped_observation.facts["diff_sha256"],
+            "policy_decision_ref": trail.policy_ref("git.diff"),
         },
     )
 
@@ -839,7 +869,6 @@ def _run_in_worktree(
         (_evidence(spec, "regression-test", regression), regression),
     )
     for item, observation in final_items:
-        _record_evidence(trail, item, observation)
         evidence.append(item)
     return _WorkingOutcome(tuple(evidence), None)
 
@@ -849,6 +878,8 @@ def _run_test(
     root: Path,
     authority: AuthorityContext,
     trail: _AuditTrail,
+    *,
+    phase: str,
 ) -> Observation:
     capability = TrustedTestCapability(
         command,
@@ -870,7 +901,28 @@ def _run_test(
     )
     if receipt.observation is None:
         raise ValueError("trusted test execution was denied")
-    return receipt.observation
+    observation = receipt.observation
+    trail.append(
+        "test.executed",
+        {
+            "phase": phase,
+            "command_id": observation.facts["command_id"],
+            "command_digest": trail.effect_description(
+                "shell.test"
+            ).payload_digest,
+            "passed": observation.facts["passed"],
+            "exit_code": observation.facts["exit_code"],
+            "timed_out": observation.facts["timed_out"],
+            "output_truncated": observation.facts["output_truncated"],
+            "descendants_terminated": observation.facts[
+                "descendants_terminated"
+            ],
+            "stdout_sha256": observation.facts["stdout_sha256"],
+            "stderr_sha256": observation.facts["stderr_sha256"],
+            "policy_decision_ref": receipt.invocation_id,
+        },
+    )
+    return observation
 
 
 def _run_diff(
@@ -948,14 +1000,7 @@ def _run_change_set_readback(
         observations.append(observation)
         observed_digest = observation.facts["content_sha256"]
         matches = matches and observed_digest == expected[relative_path]
-        trail.append(
-            "readback.observed",
-            {
-                "path": relative_path,
-                "observation_id": observation.id,
-                "content_sha256": observed_digest,
-            },
-        )
+        trail.record_readback(relative_path)
 
     observed_at = max(item.observed_at for item in observations)
     return Observation(
@@ -1082,6 +1127,27 @@ def _repository_context(files: tuple[RepositoryFile, ...]) -> str:
     )
 
 
+def _proposal_event_payload(changes: tuple[CodeChange, ...]) -> Mapping:
+    material = tuple(
+        {
+            "relative_path": change.relative_path,
+            "base_sha256": change.base_sha256,
+            "replacement_sha256": _sha256_text(change.replacement_text),
+        }
+        for change in changes
+    )
+    return {
+        "proposal_sha256": _sha256_text(
+            json.dumps(material, sort_keys=True, separators=(",", ":"))
+        ),
+        "relative_paths": [change.relative_path for change in changes],
+        "file_count": len(changes),
+        "replacement_bytes": sum(
+            len(change.replacement_text.encode("utf-8")) for change in changes
+        ),
+    }
+
+
 def _normalized_user_path(value: str) -> str:
     if not isinstance(value, str):
         raise ValueError("allowed paths must be text")
@@ -1167,56 +1233,6 @@ def _evidence(
     )
 
 
-def _record_evidence(
-    trail: _AuditTrail,
-    item: Evidence,
-    observation: Observation,
-) -> None:
-    condition = item.observable_condition
-    trail.append(
-        "evidence.recorded",
-        {
-            "evidence_id": item.id,
-            "criterion_id": item.criterion_id,
-            "observation_id": observation.id,
-            "source_ref": observation.source.locator,
-            "source_authority": observation.source.authority,
-            "observed_at": observation.observed_at.isoformat(),
-            "facts": dict(observation.facts),
-            "artifact_refs": list(observation.artifact_refs),
-            "kind": item.kind.value,
-            "disposition": item.disposition.value,
-            "producer": item.producer,
-            "scope": item.scope,
-            "observable_condition": (
-                None
-                if condition is None
-                else {
-                    "source_kind": condition.source_kind,
-                    "fact_key": condition.fact_key,
-                    "operator": condition.operator,
-                    "expected_value": condition.expected_value,
-                }
-            ),
-        },
-    )
-
-
-def _record_constraint_evidence(
-    trail: _AuditTrail,
-    item: ConstraintEvidence,
-) -> None:
-    trail.append(
-        "evidence.recorded",
-        {
-            "evidence_id": item.id,
-            "constraint": item.constraint.statement,
-            "observation_id": item.observation_id,
-            "disposition": item.disposition.value,
-        },
-    )
-
-
 def _direct_result(
     execution: ExecutionStatus,
     verification: VerificationStatus,
@@ -1244,15 +1260,38 @@ def _record_result(
     store: SqliteEventStore,
     trail: _AuditTrail,
     result: ExecutionResult,
+    report: VerificationReport | None,
 ) -> None:
     trail.append(
-        "verification.result",
+        "coding.verification_result",
         {
             "execution_status": result.execution_status.value,
             "verification_status": result.verification_status.value,
             "evidence_refs": list(result.evidence_refs),
+            "criteria": []
+            if report is None
+            else [
+                {
+                    "criterion_id": item.criterion_id,
+                    "status": item.status.value,
+                    "evidence_ids": list(item.evidence_ids),
+                }
+                for item in report.criteria
+            ],
+            "constraints": []
+            if report is None
+            else [
+                {
+                    "statement_sha256": _sha256_text(item.constraint.statement),
+                    "status": item.status.value,
+                    "evidence_ids": list(item.evidence_ids),
+                }
+                for item in report.constraints
+            ],
+            "readback_paths": list(trail.readback_paths()),
         },
     )
+    trail.append_cleanup()
     store.save_snapshot(
         ExecutionSnapshot(
             trail.execution_id,
@@ -1268,8 +1307,10 @@ def _finish(
     store: SqliteEventStore,
     trail: _AuditTrail,
     result: ExecutionResult,
+    *,
+    report: VerificationReport | None = None,
 ) -> ExecutionResult:
-    _record_result(store, trail, result)
+    _record_result(store, trail, result, report)
     store.close()
     return result
 

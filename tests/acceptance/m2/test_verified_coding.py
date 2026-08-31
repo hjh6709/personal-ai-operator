@@ -45,7 +45,11 @@ class VerifiedCodingAcceptanceTest(unittest.TestCase):
         )
         self.assertTrue(
             all(
-                sum(event.event_type == "worker.completed" for event in run.events) == 1
+                sum(
+                    event.event_type == "worker.proposal_received"
+                    for event in run.events
+                )
+                == 1
                 for run in runs
             )
         )
@@ -58,7 +62,7 @@ class VerifiedCodingAcceptanceTest(unittest.TestCase):
         self.assertEqual(8, len(set(run.result.evidence_refs)))
         self.assertEqual(run.result.evidence_refs, run.result.result_card.evidence_trace)
         self.assertTrue(
-            {"test.executed", "diff.observed", "working_state.cleaned"}.issubset(
+            {"test.executed", "diff.observed", "worktree.cleaned"}.issubset(
                 event.event_type for event in run.events
             )
         )

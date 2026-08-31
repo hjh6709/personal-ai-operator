@@ -19,6 +19,18 @@ REPLACEMENT = (
     "def is_authorized(username: str) -> bool:\n"
     '    return username.strip() == "admin"\n'
 )
+APPROVED_CODING_EVENTS = {
+    "repository.inspected",
+    "worktree.created",
+    "worker.started",
+    "worker.proposal_received",
+    "change.applied",
+    "test.executed",
+    "diff.observed",
+    "original_tree.observed",
+    "coding.verification_result",
+    "worktree.cleaned",
+}
 
 
 def digest(value: str) -> str:
@@ -26,6 +38,77 @@ def digest(value: str) -> str:
 
 
 class CodingWorkflowTest(unittest.TestCase):
+    def test_worker_audit_uses_only_bounded_release_contract_events(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            run = run_fixture("worker", Path(directory), "release-audit")
+
+        event_types = tuple(event.event_type for event in run.events)
+        self.assertEqual(
+            (
+                "repository.inspected",
+                "worktree.created",
+                "test.executed",
+                "worker.started",
+                "worker.proposal_received",
+                "change.applied",
+                "test.executed",
+                "test.executed",
+                "diff.observed",
+                "original_tree.observed",
+                "coding.verification_result",
+                "worktree.cleaned",
+            ),
+            event_types,
+        )
+        self.assertTrue(set(event_types).issubset(APPROVED_CODING_EVENTS))
+        self.assertEqual(
+            tuple(range(1, len(run.events) + 1)),
+            tuple(event.sequence for event in run.events),
+        )
+        worker = next(
+            event for event in run.events if event.event_type == "worker.started"
+        )
+        self.assertEqual("fixture", worker.payload["provider_id"])
+        self.assertEqual("1", worker.payload["provider_version"])
+        self.assertEqual(1, worker.payload["attempt"])
+        self.assertTrue(worker.payload["policy_decision_ref"])
+        protected_events = tuple(
+            event
+            for event in run.events
+            if event.event_type
+            in {
+                "repository.inspected",
+                "worktree.created",
+                "worker.started",
+                "change.applied",
+                "test.executed",
+                "diff.observed",
+                "original_tree.observed",
+            }
+        )
+        self.assertTrue(
+            all(event.payload.get("policy_decision_ref") for event in protected_events)
+        )
+        serialized = repr(run.events)
+        for forbidden in (
+            "def is_authorized",
+            REPLACEMENT,
+            "candidate_spec",
+            "private_model_reasoning",
+            "credential",
+            "stdout\":",
+            "stderr\":",
+        ):
+            self.assertNotIn(forbidden, serialized)
+        self.assertEqual(
+            list(run.result.evidence_refs),
+            run.events[-2].payload["evidence_refs"],
+        )
+        self.assertEqual(
+            run.snapshot.verification_status.value,
+            run.events[-2].payload["verification_status"],
+        )
+
     def test_trusted_entrypoint_accepts_intent_not_execution_authority(self) -> None:
         parameters = inspect.signature(run_verified_coding).parameters
         forbidden = {
@@ -160,41 +243,32 @@ class CodingWorkflowTest(unittest.TestCase):
             run = run_fixture("scripted", Path(directory), "audit-order")
 
         event_types = tuple(event.event_type for event in run.events)
-        policy_operations = tuple(
-            event.payload["operation"]
-            for event in run.events
-            if event.event_type == "policy.decided"
-        )
-        self.assertEqual(
-            (
-                "git.repository.inspect",
-                "git.worktree.create",
-                "shell.test",
-                "filesystem.repository_context_read",
-                "filesystem.read",
-                "filesystem.write",
-                "shell.test",
-                "shell.test",
-                "filesystem.read",
-                "git.diff",
-                "git.repository.inspect",
-            ),
-            policy_operations,
-        )
-        self.assertLess(
-            event_types.index("policy.decided"),
-            event_types.index("working_state.prepared"),
-        )
-        self.assertNotIn(REPLACEMENT, repr(run.events))
-        evidence_events = tuple(
+        self.assertTrue(set(event_types).issubset(APPROVED_CODING_EVENTS))
+        protected = tuple(
             event
             for event in run.events
-            if event.event_type == "evidence.recorded"
+            if event.event_type
+            in {
+                "repository.inspected",
+                "worktree.created",
+                "change.applied",
+                "test.executed",
+                "diff.observed",
+                "original_tree.observed",
+            }
         )
-        self.assertEqual(8, len(evidence_events))
+        self.assertTrue(
+            all(event.payload.get("policy_decision_ref") for event in protected)
+        )
+        self.assertNotIn(REPLACEMENT, repr(run.events))
+        verification = next(
+            event
+            for event in run.events
+            if event.event_type == "coding.verification_result"
+        )
         self.assertEqual(
-            set(run.result.evidence_refs),
-            {event.payload["evidence_id"] for event in evidence_events},
+            list(run.result.evidence_refs),
+            verification.payload["evidence_refs"],
         )
         self.assertEqual(ExecutionStatus.COMPLETED, run.snapshot.execution_status)
         self.assertEqual(VerificationStatus.VERIFIED, run.snapshot.verification_status)
@@ -251,12 +325,15 @@ class CodingWorkflowTest(unittest.TestCase):
 
         self.assertEqual(ExecutionStatus.COMPLETED, run.result.execution_status)
         self.assertEqual(VerificationStatus.VIOLATED, run.result.verification_status)
-        readbacks = tuple(
-            event.payload["path"]
+        verification = next(
+            event
             for event in run.events
-            if event.event_type == "readback.observed"
+            if event.event_type == "coding.verification_result"
         )
-        self.assertEqual(("login.py", "tests/__init__.py"), readbacks)
+        self.assertEqual(
+            ["login.py", "tests/__init__.py"],
+            verification.payload["readback_paths"],
+        )
         self.assertTrue(run.source_preserved)
         self.assertTrue(run.worktree_removed)
 
@@ -272,22 +349,17 @@ class CodingWorkflowTest(unittest.TestCase):
         self.assertEqual(VerificationStatus.UNVERIFIED, run.result.verification_status)
         self.assertFalse(run.worktree_removed)
         self.assertEqual(ExecutionStatus.FAILED, run.snapshot.execution_status)
-        self.assertEqual("verification.result", run.events[-1].event_type)
+        self.assertEqual("worktree.cleaned", run.events[-1].event_type)
+        self.assertEqual("coding.verification_result", run.events[-2].event_type)
 
     def test_model_generation_is_policy_gated_and_fixture_classified(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             run = run_fixture("worker", Path(directory), "brokered-model")
 
-        event_types = tuple(event.event_type for event in run.events)
-        model_policy_index = next(
-            index
-            for index, event in enumerate(run.events)
-            if event.event_type == "policy.decided"
-            and event.payload["operation"] == "model.generate"
+        model_event = next(
+            event for event in run.events if event.event_type == "worker.started"
         )
-        model_observation_index = event_types.index("model.observed")
-        model_event = run.events[model_observation_index]
-        self.assertLess(model_policy_index, model_observation_index)
+        self.assertTrue(model_event.payload["policy_decision_ref"])
         self.assertEqual("fixture", model_event.payload["provider_id"])
         self.assertNotIn("output_text", model_event.payload)
 
