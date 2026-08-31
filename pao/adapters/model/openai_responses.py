@@ -6,9 +6,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Protocol
 
-from pao.adapters.worker.constrained import (
-    ProposalSourceTimeout,
-    ProposalSourceUnavailable,
+from pao.ports.model_provider import (
+    ModelProviderTimeout as ProposalSourceTimeout,
+    ModelProviderUnavailable as ProposalSourceUnavailable,
 )
 
 

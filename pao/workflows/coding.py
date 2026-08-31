@@ -6,6 +6,7 @@ from uuid import uuid4
 
 from pao.adapters.filesystem.mutate import ControlledFileWriter
 from pao.adapters.filesystem.observe import FileContentCapability
+from pao.adapters.model.capability import ModelGenerateCapability
 from pao.adapters.git.diff import GitDiffCapability
 from pao.adapters.git.repository import (
     RepositoryRejected,
@@ -63,6 +64,7 @@ class CodingTask:
     event_database: Path
     scripted_changes: tuple[CodeChange, ...] = ()
     worker: ConstrainedCodingWorker | None = None
+    model_capability: ModelGenerateCapability | None = None
 
 
 @dataclass(frozen=True)
@@ -383,7 +385,49 @@ def _run_in_worktree(
 
     files = _observe_allowed_files(working_root, task.allowed_paths)
     if task.worker is not None:
-        attempt = task.worker.propose(task.goal, _repository_context(files))
+        if task.model_capability is None:
+            return _WorkingOutcome(
+                tuple(evidence),
+                _direct_result(
+                    ExecutionStatus.FAILED,
+                    VerificationStatus.UNVERIFIED,
+                    "The selected worker has no brokered model capability.",
+                ),
+            )
+        model_request = task.worker.prepare_request(
+            task.goal,
+            _repository_context(files),
+        )
+        model_broker = EffectBroker.with_capabilities(
+            {"model.generate": task.model_capability},
+            policy_gate=_AuditedPolicyGate(RulePolicyGate(), trail),
+        )
+        model_receipt = model_broker.invoke(
+            "model.generate",
+            task.model_capability.request_for(model_request),
+            working_authority,
+        )
+        if model_receipt.observation is None:
+            return _WorkingOutcome(
+                tuple(evidence),
+                _direct_result(
+                    ExecutionStatus.FAILED,
+                    VerificationStatus.UNVERIFIED,
+                    "The model generation effect was denied before provider execution.",
+                ),
+            )
+        trail.append(
+            "model.observed",
+            {
+                "provider_id": model_receipt.observation.facts["provider_id"],
+                "provider_version": model_receipt.observation.facts[
+                    "provider_version"
+                ],
+                "attempt": model_receipt.observation.facts["attempt"],
+                "status": model_receipt.observation.facts["status"],
+            },
+        )
+        attempt = task.worker.parse_observation(model_receipt.observation)
         if attempt.failure is not None:
             return _WorkingOutcome(tuple(evidence), attempt.failure)
         if attempt.proposal is None:

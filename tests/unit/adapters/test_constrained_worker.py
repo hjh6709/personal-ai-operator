@@ -1,84 +1,110 @@
-import tempfile
-import threading
-import time
 import unittest
-from pathlib import Path
+from datetime import UTC, datetime
 
-from pao.adapters.worker.constrained import (
-    ConstrainedCodingWorker,
-    ProposalSourceUnavailable,
-)
+from pao.adapters.worker.constrained import ConstrainedCodingWorker
+from pao.domain.observation import Observation, SourceRef
 from pao.domain.status import ExecutionStatus, VerificationStatus
 
 
-class UnavailableProposalSource:
-    def generate(self, task_context: str, repository_context: str) -> str:
-        raise ProposalSourceUnavailable("fixture provider is offline")
+VALID_PROPOSAL = (
+    '{"candidate_spec":null,"proposed_steps":[],"capability_requests":['
+    '{"operation":"filesystem.write","target":"source.py","payload":'
+    '{"content":"replacement\\n","base_sha256":"'
+    + "0" * 64
+    + '"}}]}'
+)
 
 
-class SlowProposalSource:
-    def __init__(self) -> None:
-        self.completed = threading.Event()
-
-    def generate(self, task_context: str, repository_context: str) -> str:
-        time.sleep(0.05)
-        self.completed.set()
-        return (
-            '{"candidate_spec":null,"proposed_steps":[],"capability_requests":['
-            '{"operation":"filesystem.write","target":"source.py","payload":'
-            '{"content":"replacement\\n","base_sha256":"'
-            + "0" * 64
-            + '"}}]}'
-        )
+def provider_observation(status: str, output_text: str | None = None) -> Observation:
+    observed_at = datetime(2026, 8, 30, tzinfo=UTC)
+    facts: dict[str, str | int] = {
+        "provider_id": "fixture",
+        "provider_version": "1",
+        "attempt": 1,
+        "status": status,
+    }
+    if output_text is not None:
+        facts["output_text"] = output_text
+    return Observation(
+        id="model-observation",
+        execution_id="execution-1",
+        source=SourceRef("provider://fixture", "MODEL_PROVIDER", observed_at),
+        observed_at=observed_at,
+        facts=facts,
+        artifact_refs=(),
+    )
 
 
 class ConstrainedCodingWorkerTest(unittest.TestCase):
-    def test_unavailable_source_returns_failed_unverified_without_side_effects(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            source = root / "source.py"
-            working = root / "working.py"
-            source.write_text("source\n", encoding="utf-8")
-            working.write_text("working\n", encoding="utf-8")
-
-            attempt = ConstrainedCodingWorker(
-                UnavailableProposalSource(),
-                timeout_seconds=1.0,
-            ).propose("fix login", "source.py: source")
-
-            source_after = source.read_text(encoding="utf-8")
-            working_after = working.read_text(encoding="utf-8")
-
-        self.assertIsNone(attempt.proposal)
-        self.assertIsNotNone(attempt.failure)
-        self.assertEqual(ExecutionStatus.FAILED, attempt.failure.execution_status)
-        self.assertEqual(
-            VerificationStatus.UNVERIFIED,
-            attempt.failure.verification_status,
+    def setUp(self) -> None:
+        self.worker = ConstrainedCodingWorker(
+            max_task_context_bytes=64,
+            max_repository_context_bytes=128,
         )
-        self.assertEqual((), attempt.failure.evidence_refs)
-        self.assertEqual("source\n", source_after)
-        self.assertEqual("working\n", working_after)
 
-    def test_timeout_discards_output_that_arrives_after_the_deadline(self) -> None:
-        source = SlowProposalSource()
+    def test_worker_prepares_only_bounded_inert_model_input(self) -> None:
+        request = self.worker.prepare_request("fix login", "source.py: source")
 
-        attempt = ConstrainedCodingWorker(
-            source,
-            timeout_seconds=0.01,
-        ).propose("fix login", "source.py: source")
-        source_completed = source.completed.wait(1.0)
+        self.assertEqual("fix login", request.task_context)
+        self.assertEqual("source.py: source", request.repository_context)
+        self.assertNotIn("source", vars(self.worker))
+        self.assertNotIn("provider", vars(self.worker))
+        self.assertNotIn("broker", vars(self.worker))
 
-        self.assertTrue(source_completed)
-        self.assertIsNone(attempt.proposal)
-        self.assertIsNotNone(attempt.failure)
-        self.assertEqual(ExecutionStatus.FAILED, attempt.failure.execution_status)
-        self.assertEqual(
-            VerificationStatus.UNVERIFIED,
-            attempt.failure.verification_status,
+    def test_worker_rejects_oversized_context_before_provider_request(self) -> None:
+        with self.assertRaisesRegex(ValueError, "task context"):
+            self.worker.prepare_request("x" * 65, "repository")
+
+    def test_unavailable_or_timeout_observation_is_failed_unverified(self) -> None:
+        for status in ("unavailable", "timeout"):
+            with self.subTest(status=status):
+                attempt = self.worker.parse_observation(provider_observation(status))
+
+                self.assertIsNone(attempt.proposal)
+                self.assertEqual(
+                    ExecutionStatus.FAILED,
+                    attempt.failure.execution_status,
+                )
+                self.assertEqual(
+                    VerificationStatus.UNVERIFIED,
+                    attempt.failure.verification_status,
+                )
+
+    def test_completed_provider_observation_is_parsed_as_untrusted_proposal(self) -> None:
+        attempt = self.worker.parse_observation(
+            provider_observation("completed", VALID_PROPOSAL)
         )
-        self.assertEqual((), attempt.failure.evidence_refs)
-        self.assertIn("timed out", attempt.failure.result_card.reason.lower())
+
+        self.assertIsNotNone(attempt.proposal)
+        self.assertIsNone(attempt.failure)
+
+    def test_wrong_source_or_malformed_envelope_fails_conservatively(self) -> None:
+        current = provider_observation("completed", VALID_PROPOSAL)
+        wrong_source = Observation(
+            id=current.id,
+            execution_id=current.execution_id,
+            source=SourceRef(
+                current.source.locator,
+                "WORKER_ASSERTION",
+                current.observed_at,
+            ),
+            observed_at=current.observed_at,
+            facts=current.facts,
+            artifact_refs=(),
+        )
+
+        for observation in (
+            wrong_source,
+            provider_observation("completed"),
+            provider_observation("malformed"),
+        ):
+            with self.subTest(observation=observation):
+                attempt = self.worker.parse_observation(observation)
+                self.assertIsNone(attempt.proposal)
+                self.assertEqual(
+                    VerificationStatus.UNVERIFIED,
+                    attempt.failure.verification_status,
+                )
 
 
 if __name__ == "__main__":

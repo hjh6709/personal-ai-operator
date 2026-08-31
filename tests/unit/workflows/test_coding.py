@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import pao.workflows.coding as coding
 from pao.adapters.git.repository import inspect_repository
 from pao.adapters.shell.test_runner import TrustedTestCommand
 from pao.domain.authority import AuthorityContext, ProjectPolicy, UserGrant
@@ -215,6 +216,31 @@ class CodingWorkflowTest(unittest.TestCase):
         self.assertFalse(run.worktree_removed)
         self.assertEqual(ExecutionStatus.FAILED, run.snapshot.execution_status)
         self.assertEqual("verification.result", run.events[-1].event_type)
+
+    def test_model_generation_is_policy_gated_and_fixture_classified(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            run = run_fixture("worker", Path(directory), "brokered-model")
+
+        event_types = tuple(event.event_type for event in run.events)
+        model_policy_index = next(
+            index
+            for index, event in enumerate(run.events)
+            if event.event_type == "policy.decided"
+            and event.payload["operation"] == "model.generate"
+        )
+        model_observation_index = event_types.index("model.observed")
+        model_event = run.events[model_observation_index]
+        self.assertLess(model_policy_index, model_observation_index)
+        self.assertEqual("fixture", model_event.payload["provider_id"])
+        self.assertNotIn("output_text", model_event.payload)
+
+    def test_normal_coding_module_has_no_openai_adapter_reachability(self) -> None:
+        imported_modules = {
+            getattr(value, "__module__", "")
+            for value in vars(coding).values()
+        }
+
+        self.assertNotIn("pao.adapters.model.openai_responses", imported_modules)
 
 
 if __name__ == "__main__":

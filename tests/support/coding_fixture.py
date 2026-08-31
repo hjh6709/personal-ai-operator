@@ -6,13 +6,17 @@ from pathlib import Path
 
 from pao.adapters.git._local import run_git
 from pao.adapters.git.repository import RepositoryRejected, inspect_repository
+from pao.adapters.model.capability import ModelGenerateCapability
+from pao.adapters.model.fixture import DeterministicFixtureProvider
 from pao.adapters.persistence.sqlite_events import SqliteEventStore
 from pao.adapters.shell.test_runner import TrustedTestCommand
 from pao.adapters.worker.constrained import ConstrainedCodingWorker
 from pao.domain.authority import AuthorityContext, ProjectPolicy, UserGrant
 from pao.domain.coding import CodeChange
+from pao.domain.effect import PaidCostClass
 from pao.domain.plan import ExecutionEvent, ExecutionSnapshot
 from pao.domain.result import ExecutionResult
+from pao.ports.model_provider import ModelProviderTimeout, ModelProviderUnavailable
 from pao.workflows.coding import CodingTask, run_coding
 from tests.support.git_fixture import failing_login_repository
 
@@ -42,17 +46,6 @@ class FixtureRun:
     duration_seconds: float
 
 
-class StaticProposalSource:
-    def __init__(self, output: str, source_mutation: Path | None = None) -> None:
-        self._output = output
-        self._source_mutation = source_mutation
-
-    def generate(self, task_context: str, repository_context: str) -> str:
-        if self._source_mutation is not None:
-            self._source_mutation.write_text("source mutated\n", encoding="utf-8")
-        return self._output
-
-
 def run_fixture(mode: str, artifacts: Path, execution_id: str) -> FixtureRun:
     with failing_login_repository() as repository:
         source_before = inspect_repository(repository)
@@ -75,21 +68,48 @@ def run_fixture(mode: str, artifacts: Path, execution_id: str) -> FixtureRun:
             "secondary_change_mutation": CORRECT_REPLACEMENT,
         }.get(mode)
         worker = None
+        model_capability = None
         scripted_changes: tuple[CodeChange, ...] = ()
-        if mode in {"worker", "original_mutation"}:
-            if replacement is None:
-                raise AssertionError("worker fixture requires replacement content")
-            worker = ConstrainedCodingWorker(
-                StaticProposalSource(
-                    _proposal(source_digest, replacement),
-                    repository / "login.py" if mode == "original_mutation" else None,
-                ),
-                timeout_seconds=1.0,
+        if mode in {
+            "worker",
+            "original_mutation",
+            "worker_done",
+            "worker_unavailable",
+            "worker_timeout",
+        }:
+            output = None
+            failure = None
+            on_generate = None
+            if mode in {"worker", "original_mutation"}:
+                if replacement is None:
+                    raise AssertionError("worker fixture requires replacement content")
+                output = _proposal(source_digest, replacement)
+            elif mode == "worker_done":
+                output = "done"
+            elif mode == "worker_unavailable":
+                failure = ModelProviderUnavailable("fixture provider is offline")
+            elif mode == "worker_timeout":
+                failure = ModelProviderTimeout("fixture provider timed out")
+            if mode == "original_mutation":
+                on_generate = lambda: (repository / "login.py").write_text(
+                    "source mutated\n",
+                    encoding="utf-8",
+                )
+            provider = DeterministicFixtureProvider(
+                "fixture",
+                "1",
+                output_text=output,
+                failure=failure,
+                on_generate=on_generate,
             )
-        elif mode == "worker_done":
+            model_capability = ModelGenerateCapability(
+                provider,
+                account="fixture-account",
+                paid_cost_class=PaidCostClass.ZERO_PAID,
+            )
             worker = ConstrainedCodingWorker(
-                StaticProposalSource("done"),
-                timeout_seconds=1.0,
+                max_task_context_bytes=8 * 1024,
+                max_repository_context_bytes=128 * 1024,
             )
         elif replacement is not None:
             scripted_changes = (
@@ -182,12 +202,18 @@ def run_fixture(mode: str, artifacts: Path, execution_id: str) -> FixtureRun:
             allowed_paths=allowed_paths,
             expected_path="login.py",
             expected_content_sha256=_digest(CORRECT_REPLACEMENT),
-            authority=_authority(repository, worktree, execution_id),
+            authority=_authority(
+                repository,
+                worktree,
+                execution_id,
+                include_model=model_capability is not None,
+            ),
             targeted_test=targeted_test,
             regression_test=regression_test,
             event_database=event_database,
             scripted_changes=scripted_changes,
             worker=worker,
+            model_capability=model_capability,
         )
         started = time.monotonic()
         result = run_coding(task)
@@ -219,18 +245,35 @@ def run_fixture(mode: str, artifacts: Path, execution_id: str) -> FixtureRun:
     )
 
 
-def _authority(repository: Path, worktree: Path, execution_id: str) -> AuthorityContext:
+def _authority(
+    repository: Path,
+    worktree: Path,
+    execution_id: str,
+    *,
+    include_model: bool,
+) -> AuthorityContext:
+    grants = [
+        UserGrant(
+            "git.worktree.create",
+            str(worktree),
+            "m2-coding-task",
+            None,
+            "create-and-clean-disposable-worktree",
+        ),
+    ]
+    if include_model:
+        grants.append(
+            UserGrant(
+                "model.generate",
+                "provider://fixture",
+                None,
+                "fixture-account",
+                None,
+            )
+        )
     return AuthorityContext(
         execution_id=execution_id,
-        current_user_grants=(
-            UserGrant(
-                "git.worktree.create",
-                str(worktree),
-                "m2-coding-task",
-                None,
-                "create-and-clean-disposable-worktree",
-            ),
-        ),
+        current_user_grants=tuple(grants),
         project_policy_refs=("m2-working-state",),
         project_policy=ProjectPolicy(
             filesystem_roots=(str(repository.parent),),
@@ -240,6 +283,7 @@ def _authority(repository: Path, worktree: Path, execution_id: str) -> Authority
                 "shell.test",
                 "git.diff",
             ),
+            require_zero_paid_cost=True,
         ),
     )
 

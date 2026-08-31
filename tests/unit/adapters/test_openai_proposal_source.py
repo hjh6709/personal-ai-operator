@@ -8,14 +8,13 @@ from pao.adapters.model.openai_responses import (
     OpenAIProposalConfig,
     OpenAIProposalSource,
 )
-from pao.adapters.worker.constrained import (
-    ConstrainedCodingWorker,
-    ProposalSourceTimeout,
-    ProposalSourceUnavailable,
+from pao.adapters.worker.constrained import ProposalSourceTimeout, ProposalSourceUnavailable
+from pao.core.change_proposal import (
+    MalformedProposalError,
+    parse_worker_proposal,
+    validate_proposal,
 )
-from pao.core.change_proposal import MalformedProposalError, validate_proposal
 from pao.domain.coding import RepositoryFile
-from pao.domain.status import ExecutionStatus, VerificationStatus
 
 
 SOURCE = 'def is_authorized(username):\n    return username == "admin"\n'
@@ -140,20 +139,15 @@ class OpenAIProposalSourceTest(unittest.TestCase):
         self.assertNotIn("live-secret", str(raised.exception))
         self.assertIsNone(raised.exception.__cause__)
 
-    def test_provider_timeout_uses_existing_failed_unverified_worker_result(self) -> None:
+    def test_provider_timeout_is_reported_without_exposing_credential(self) -> None:
         transport = RecordingTransport()
         transport.error = TimeoutError("Bearer live-secret timed out")
-        worker = ConstrainedCodingWorker(source(transport), timeout_seconds=1.0)
 
-        attempt = worker.propose("task", "repository")
+        with self.assertRaises(ProposalSourceTimeout) as raised:
+            source(transport).generate("task", "repository")
 
-        self.assertIsNone(attempt.proposal)
-        self.assertEqual(ExecutionStatus.FAILED, attempt.failure.execution_status)
-        self.assertEqual(
-            VerificationStatus.UNVERIFIED,
-            attempt.failure.verification_status,
-        )
-        self.assertIn("timed out", attempt.failure.result_card.reason.lower())
+        self.assertIn("timed out", str(raised.exception).lower())
+        self.assertNotIn("live-secret", str(raised.exception))
 
     def test_oversized_response_is_rejected_conservatively(self) -> None:
         transport = RecordingTransport()
@@ -172,38 +166,34 @@ class OpenAIProposalSourceTest(unittest.TestCase):
             source(transport).generate("task", "repository")
 
     def test_malformed_model_output_cannot_become_worker_proposal(self) -> None:
-        worker = ConstrainedCodingWorker(
-            source(RecordingTransport("not JSON")),
-            timeout_seconds=1.0,
-        )
+        output = source(RecordingTransport("not JSON")).generate("task", "repository")
 
         with self.assertRaises(MalformedProposalError):
-            worker.propose("task", "repository")
+            parse_worker_proposal(output)
 
     def test_authority_shaped_model_output_is_rejected_by_existing_parser(self) -> None:
         value = json.loads(VALID_PROPOSAL)
         value["authority"] = {"allowed_root": "/"}
-        worker = ConstrainedCodingWorker(
-            source(RecordingTransport(json.dumps(value))),
-            timeout_seconds=1.0,
+        output = source(RecordingTransport(json.dumps(value))).generate(
+            "task",
+            "repository",
         )
 
         with self.assertRaises(MalformedProposalError):
-            worker.propose("task", "repository")
+            parse_worker_proposal(output)
 
     def test_outside_path_from_model_is_rejected_by_existing_validation(self) -> None:
         value = json.loads(VALID_PROPOSAL)
         value["capability_requests"][0]["target"] = "../login.py"
-        worker = ConstrainedCodingWorker(
-            source(RecordingTransport(json.dumps(value))),
-            timeout_seconds=1.0,
+        output = source(RecordingTransport(json.dumps(value))).generate(
+            "task",
+            "repository",
         )
-
-        attempt = worker.propose("task", "repository")
+        proposal = parse_worker_proposal(output)
 
         with self.assertRaises(MalformedProposalError):
             validate_proposal(
-                attempt.proposal,
+                proposal,
                 allowed_paths=("login.py",),
                 files=(RepositoryFile("login.py", DIGEST, SOURCE),),
             )
