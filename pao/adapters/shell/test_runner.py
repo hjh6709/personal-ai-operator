@@ -87,6 +87,7 @@ class TrustedTestCapability:
                 "exit_code": process.exit_code,
                 "timed_out": process.timed_out,
                 "output_truncated": process.output_truncated,
+                "descendants_terminated": process.descendants_terminated,
                 "stdout_sha256": stdout_digest,
                 "stderr_sha256": stderr_digest,
             },

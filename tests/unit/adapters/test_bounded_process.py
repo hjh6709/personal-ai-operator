@@ -96,6 +96,41 @@ class BoundedProcessRunnerTest(unittest.TestCase):
         self.assertTrue(result.output_truncated)
         self.assertLessEqual(len(result.stdout.encode()) + len(result.stderr.encode()), 64)
 
+    def test_output_overflow_terminates_process_group_before_descendant_effect(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            marker = root / "overflow-descendant-marker"
+            child = (
+                "import time,pathlib;"
+                "time.sleep(0.5);"
+                f"pathlib.Path({str(marker)!r}).write_text('escaped')"
+            )
+            script = (
+                "import os,subprocess,time;"
+                f"subprocess.Popen(['python3','-c',{child!r}]);"
+                "os.write(1,b'x'*(1024*1024));"
+                "time.sleep(5)"
+            )
+
+            result = BoundedProcessRunner(root).run(
+                ("python3", "-c", script),
+                root,
+                {},
+                ProcessLimits(2.0, 1024),
+            )
+            time.sleep(0.6)
+            marker_exists = marker.exists()
+
+        self.assertFalse(result.timed_out)
+        self.assertTrue(result.output_truncated)
+        self.assertTrue(result.descendants_terminated)
+        self.assertIsNone(result.exit_code)
+        self.assertLessEqual(
+            len(result.stdout.encode()) + len(result.stderr.encode()),
+            1024,
+        )
+        self.assertFalse(marker_exists)
+
 
 if __name__ == "__main__":
     unittest.main()
