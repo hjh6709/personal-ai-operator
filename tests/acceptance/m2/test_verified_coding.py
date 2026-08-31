@@ -50,12 +50,12 @@ class VerifiedCodingAcceptanceTest(unittest.TestCase):
             )
         )
 
-    def test_verified_result_has_all_six_current_evidence_links(self) -> None:
+    def test_verified_result_has_outcome_and_runtime_constraint_evidence_links(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             run = run_fixture("scripted", Path(directory), "six-evidence")
 
-        self.assertEqual(6, len(run.result.evidence_refs))
-        self.assertEqual(6, len(set(run.result.evidence_refs)))
+        self.assertEqual(8, len(run.result.evidence_refs))
+        self.assertEqual(8, len(set(run.result.evidence_refs)))
         self.assertEqual(run.result.evidence_refs, run.result.result_card.evidence_trace)
         self.assertTrue(
             {"test.executed", "diff.observed", "working_state.cleaned"}.issubset(

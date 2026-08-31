@@ -1,9 +1,12 @@
 import json
+import io
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 
-from pao.cli import render_result
+from pao.cli import main, render_result
 from pao.domain.result import ExecutionResult, ResultCard
 from pao.domain.status import ExecutionStatus, VerificationStatus
+from tests.support.git_fixture import failing_login_repository
 
 
 def execution_result() -> ExecutionResult:
@@ -44,6 +47,46 @@ class CliResultSurfaceTest(unittest.TestCase):
             },
             json.loads(rendered),
         )
+
+    def test_code_command_runs_only_the_fixed_fixture_profile(self) -> None:
+        with failing_login_repository() as repository:
+            output = io.StringIO()
+            with redirect_stdout(output):
+                exit_code = main(
+                    (
+                        "code",
+                        "--repo",
+                        str(repository),
+                        "--goal",
+                        "Authorize surrounding whitespace",
+                        "--allowed-path",
+                        "login.py",
+                        "--target-test",
+                        "tests.test_login.LoginTests.test_surrounding_whitespace",
+                        "--output",
+                        "json",
+                    )
+                )
+
+        rendered = json.loads(output.getvalue())
+        self.assertEqual(0, exit_code)
+        self.assertEqual("verified", rendered["verification"])
+
+    def test_code_command_rejects_execution_internals(self) -> None:
+        forbidden_options = (
+            "--worktree",
+            "--command",
+            "--provider",
+            "--credential",
+            "--commit",
+            "--push",
+            "--deploy",
+        )
+        for option in forbidden_options:
+            with self.subTest(option=option), redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as raised:
+                    main(("code", option, "caller-value"))
+                self.assertEqual(2, raised.exception.code)
 
 
 if __name__ == "__main__":

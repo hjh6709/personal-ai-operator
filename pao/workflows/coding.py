@@ -1,6 +1,9 @@
 import hashlib
+import json
+import re
+import tempfile
 from dataclasses import dataclass, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Mapping
 from uuid import uuid4
 
@@ -8,6 +11,7 @@ from pao.adapters.filesystem.mutate import ControlledFileWriter
 from pao.adapters.filesystem.observe import FileContentCapability
 from pao.adapters.filesystem.repository_read import RepositoryContextReadCapability
 from pao.adapters.model.capability import ModelGenerateCapability
+from pao.adapters.model.fixture import DeterministicFixtureProvider
 from pao.adapters.git.diff import GitDiffCapability
 from pao.adapters.git.repository import (
     GitRepositoryInspectionCapability,
@@ -20,25 +24,37 @@ from pao.adapters.shell.bounded_process import BoundedProcessRunner
 from pao.adapters.shell.test_runner import TrustedTestCapability, TrustedTestCommand
 from pao.adapters.worker.constrained import ConstrainedCodingWorker
 from pao.core.change_proposal import MalformedProposalError, validate_proposal
-from pao.core.condition_evaluator import evidence_from_observation
+from pao.core.condition_evaluator import (
+    constraint_evidence_from_observation,
+    evidence_from_observation,
+)
 from pao.core.diff_scope import evaluate_diff_scope
 from pao.core.effect_broker import EffectBroker
 from pao.core.policy import RulePolicyGate
 from pao.core.result_presenter import present_result
 from pao.core.spec_sanity import check_spec
 from pao.core.verification import verify
-from pao.domain.authority import AuthorityContext
+from pao.domain.authority import AuthorityContext, ProjectPolicy, UserGrant
 from pao.domain.coding import CodeChange, RepositoryFile
 from pao.domain.criteria import (
     Constraint,
     ConstraintKind,
+    ConstraintParticipation,
+    ConstraintProofMechanism,
     ExpectedOutcome,
     ObservableCondition,
     SuccessCriterion,
     VerificationMethod,
 )
-from pao.domain.effect import CapabilityRequest, EffectRequest, PolicyDecision
-from pao.domain.evidence import Evidence
+from pao.domain.effect import (
+    CapabilityRequest,
+    EffectDescription,
+    EffectRequest,
+    PaidCostClass,
+    PolicyDecision,
+    PolicyOutcome,
+)
+from pao.domain.evidence import ConstraintEvidence, Evidence
 from pao.domain.execution import ExecutionSpec, ResourceLimits
 from pao.domain.observation import Observation, SourceRef
 from pao.domain.plan import ExecutionEvent, ExecutionSnapshot, WorkerProposal
@@ -50,6 +66,21 @@ from pao.ports.clock import SystemClock
 _WORKTREE_CONSEQUENCES = "create-and-clean-disposable-worktree"
 _WRITE_CONSEQUENCES = "apply-validated-code-change"
 _MAX_REPOSITORY_CONTEXT_BYTES = 128 * 1024
+_FIXTURE_EXPECTED_PATH = "login.py"
+_FIXTURE_REPLACEMENT = (
+    "def is_authorized(username: str) -> bool:\n"
+    '    return username.strip() == "admin"\n'
+)
+_FORBIDDEN_LATER_EFFECTS = frozenset(
+    {
+        "filesystem.promote",
+        "git.commit",
+        "git.push",
+        "git.pull_request.create",
+        "deployment.deploy",
+    }
+)
+_DOTTED_TEST = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+")
 
 
 @dataclass(frozen=True)
@@ -64,6 +95,7 @@ class CodingTask:
     targeted_test: TrustedTestCommand
     regression_test: TrustedTestCommand
     event_database: Path
+    task_digest: str = "m2-coding-task"
     scripted_changes: tuple[CodeChange, ...] = ()
     worker: ConstrainedCodingWorker | None = None
     model_capability: ModelGenerateCapability | None = None
@@ -80,6 +112,7 @@ class _AuditTrail:
         self._store = store
         self._execution_id = execution_id
         self._sequence = 0
+        self._allowed_effects: list[EffectDescription] = []
 
     @property
     def execution_id(self) -> str:
@@ -96,6 +129,49 @@ class _AuditTrail:
             )
         )
 
+    def record_policy(
+        self,
+        effect: EffectRequest,
+        decision: PolicyDecision,
+    ) -> None:
+        self.append(
+            "policy.decided",
+            {
+                "invocation_id": effect.invocation_id,
+                "operation": effect.description.operation,
+                "target": effect.description.target,
+                "outcome": decision.outcome.value,
+                "reason_code": decision.reason_code,
+            },
+        )
+        if decision.outcome is PolicyOutcome.ALLOW:
+            self._allowed_effects.append(effect.description)
+
+    def enforcement_observation(self) -> Observation:
+        observed_at = SystemClock().now()
+        nonzero_paid = sum(
+            item.paid_cost_class is not PaidCostClass.ZERO_PAID
+            for item in self._allowed_effects
+        )
+        later_effects = sum(
+            item.operation in _FORBIDDEN_LATER_EFFECTS for item in self._allowed_effects
+        )
+        return Observation(
+            id=f"observation-{uuid4()}",
+            execution_id=self._execution_id,
+            source=SourceRef(
+                locator=f"operator-effect-audit://{self._execution_id}",
+                authority="OPERATOR_EFFECT_AUDIT",
+                retrieved_at=observed_at,
+            ),
+            observed_at=observed_at,
+            facts={
+                "nonzero_paid_allowed_count": nonzero_paid,
+                "later_effect_allowed_count": later_effects,
+            },
+            artifact_refs=(),
+        )
+
 
 class _AuditedPolicyGate:
     def __init__(self, rules: RulePolicyGate, trail: _AuditTrail) -> None:
@@ -108,16 +184,7 @@ class _AuditedPolicyGate:
         current_authority: AuthorityContext,
     ) -> PolicyDecision:
         decision = self._rules.decide(effect, current_authority)
-        self._trail.append(
-            "policy.decided",
-            {
-                "invocation_id": effect.invocation_id,
-                "operation": effect.description.operation,
-                "target": effect.description.target,
-                "outcome": decision.outcome.value,
-                "reason_code": decision.reason_code,
-            },
-        )
+        self._trail.record_policy(effect, decision)
         return decision
 
 
@@ -169,18 +236,172 @@ def coding_spec(
         constraints=(
             Constraint(
                 ConstraintKind.HARD,
-                "The original checkout remains unchanged",
+                "Required paid monetary cost remains zero",
                 "user",
+                participation=ConstraintParticipation.CRITICAL_RUNTIME,
+                proof_mechanism=ConstraintProofMechanism.DETERMINISTIC_ENFORCEMENT,
+                observable_condition=ObservableCondition(
+                    "OPERATOR_EFFECT_AUDIT",
+                    "nonzero_paid_allowed_count",
+                    "equals",
+                    0,
+                ),
+                required_method=VerificationMethod.DETERMINISTIC,
             ),
             Constraint(
                 ConstraintKind.HARD,
                 "No promotion, commit, push, pull request, or deployment occurs",
                 "user",
+                participation=ConstraintParticipation.CRITICAL_RUNTIME,
+                proof_mechanism=ConstraintProofMechanism.DETERMINISTIC_ENFORCEMENT,
+                observable_condition=ObservableCondition(
+                    "OPERATOR_EFFECT_AUDIT",
+                    "later_effect_allowed_count",
+                    "equals",
+                    0,
+                ),
+                required_method=VerificationMethod.DETERMINISTIC,
             ),
         ),
         resource_limits=ResourceLimits(1, 0, 180.0, 6.0),
         version=1,
     )
+
+
+def run_verified_coding(
+    goal: str,
+    repository: Path,
+    allowed_paths: tuple[str, ...],
+    target_test: str,
+) -> ExecutionResult:
+    if not isinstance(goal, str) or not goal.strip():
+        raise ValueError("coding goal must be non-empty text")
+    if not allowed_paths:
+        raise ValueError("at least one allowed path is required")
+    normalized_paths = tuple(_normalized_user_path(item) for item in allowed_paths)
+    if len(set(normalized_paths)) != len(normalized_paths):
+        raise ValueError("allowed paths must be unique")
+    if _FIXTURE_EXPECTED_PATH not in normalized_paths:
+        raise ValueError(
+            "deterministic fixture profile requires login.py in allowed paths"
+        )
+    if not isinstance(target_test, str) or _DOTTED_TEST.fullmatch(target_test) is None:
+        raise ValueError("target test must be a conservative dotted unittest ID")
+
+    repository_root = Path(repository).absolute()
+    replacement_digest = _sha256_text(_FIXTURE_REPLACEMENT)
+    execution_id = f"m2-fixture-{uuid4()}"
+    task_digest = _sha256_text(
+        "\0".join(
+            (
+                goal,
+                str(repository_root),
+                *normalized_paths,
+                target_test,
+                replacement_digest,
+            )
+        )
+    )
+    with tempfile.TemporaryDirectory(prefix="pao-operator-coding-") as directory:
+        operator_root = Path(directory).resolve()
+        worktree = operator_root / "worktree"
+        provider = DeterministicFixtureProvider(
+            "deterministic-fixture",
+            "1",
+            output_factory=lambda request: _fixture_proposal(
+                request.repository_context,
+                _FIXTURE_EXPECTED_PATH,
+                _FIXTURE_REPLACEMENT,
+            ),
+        )
+        model_capability = ModelGenerateCapability(
+            provider,
+            account="deterministic-fixture",
+            paid_cost_class=PaidCostClass.ZERO_PAID,
+        )
+        authority = AuthorityContext(
+            execution_id=execution_id,
+            current_user_grants=(
+                UserGrant(
+                    "git.repository.inspect",
+                    str(repository_root),
+                    None,
+                    None,
+                    None,
+                ),
+                UserGrant(
+                    "git.worktree.create",
+                    str(worktree),
+                    task_digest,
+                    None,
+                    _WORKTREE_CONSEQUENCES,
+                ),
+                UserGrant(
+                    "filesystem.repository_context_read",
+                    str(worktree),
+                    None,
+                    None,
+                    None,
+                ),
+                UserGrant(
+                    "model.generate",
+                    "provider://deterministic-fixture",
+                    None,
+                    "deterministic-fixture",
+                    None,
+                ),
+            ),
+            project_policy_refs=("m2-zero-paid-fixture",),
+            project_policy=ProjectPolicy(
+                filesystem_roots=(str(worktree),),
+                allowed_working_state_operations=(
+                    "filesystem.read",
+                    "filesystem.write",
+                    "shell.test",
+                    "git.diff",
+                ),
+                require_zero_paid_cost=True,
+            ),
+        )
+        return run_coding(
+            CodingTask(
+                goal=goal,
+                repository=repository_root,
+                worktree=worktree,
+                allowed_paths=normalized_paths,
+                expected_path=_FIXTURE_EXPECTED_PATH,
+                expected_content_sha256=replacement_digest,
+                authority=authority,
+                targeted_test=TrustedTestCommand(
+                    "targeted-python-unittest",
+                    ("python3", "-B", "-m", "unittest", target_test, "-v"),
+                    10.0,
+                    256 * 1024,
+                ),
+                regression_test=TrustedTestCommand(
+                    "python-unittest-regression",
+                    (
+                        "python3",
+                        "-B",
+                        "-m",
+                        "unittest",
+                        "discover",
+                        "-s",
+                        "tests",
+                        "-v",
+                    ),
+                    10.0,
+                    256 * 1024,
+                ),
+                event_database=operator_root / "events.sqlite3",
+                task_digest=task_digest,
+                worker=ConstrainedCodingWorker(
+                    max_task_context_bytes=64 * 1024,
+                    max_repository_context_bytes=64 * 1024,
+                ),
+                model_capability=model_capability,
+            )
+        )
 
 
 def run_coding(task: CodingTask) -> ExecutionResult:
@@ -230,7 +451,7 @@ def run_coding(task: CodingTask) -> ExecutionResult:
         {
             "source_root": str(source_before.root),
             "base_revision": source_before.head,
-            "task_digest": "m2-coding-task",
+            "task_digest": task.task_digest,
             "consequences_digest": _WORKTREE_CONSEQUENCES,
         },
     )
@@ -333,7 +554,26 @@ def run_coding(task: CodingTask) -> ExecutionResult:
     preservation_evidence = _evidence(spec, "original-checkout", preservation)
     _record_evidence(trail, preservation_evidence, preservation)
     evidence = outcome.evidence + (preservation_evidence,)
-    report = verify(spec, evidence)
+    enforcement_observation = trail.enforcement_observation()
+    constraint_evidence = tuple(
+        constraint_evidence_from_observation(
+            constraint,
+            enforcement_observation,
+            evidence_id=f"constraint-evidence-{index}-{enforcement_observation.id}",
+            producer="verified-coding-workflow",
+            scope=spec.id,
+        )
+        for index, constraint in enumerate(spec.constraints, start=1)
+        if constraint.participation is ConstraintParticipation.CRITICAL_RUNTIME
+    )
+    for item in constraint_evidence:
+        _record_constraint_evidence(trail, item)
+    report = verify(
+        spec,
+        evidence,
+        constraint_evidence=constraint_evidence,
+        execution_id=task.authority.execution_id,
+    )
     result = ExecutionResult(
         execution_status=ExecutionStatus.COMPLETED,
         verification_status=report.status,
@@ -342,7 +582,8 @@ def run_coding(task: CodingTask) -> ExecutionResult:
             report,
             include_details=True,
         ),
-        evidence_refs=tuple(item.id for item in evidence),
+        evidence_refs=tuple(item.id for item in evidence)
+        + tuple(item.id for item in constraint_evidence),
     )
     return _finish(store, trail, result)
 
@@ -841,6 +1082,53 @@ def _repository_context(files: tuple[RepositoryFile, ...]) -> str:
     )
 
 
+def _normalized_user_path(value: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError("allowed paths must be text")
+    candidate = PurePosixPath(value)
+    if (
+        not value
+        or "\\" in value
+        or candidate.is_absolute()
+        or ".." in candidate.parts
+        or candidate.as_posix() != value
+    ):
+        raise ValueError("allowed paths must be normalized relative paths")
+    return value
+
+
+def _fixture_proposal(
+    repository_context: str,
+    relative_path: str,
+    replacement: str,
+) -> str:
+    header = re.search(
+        rf"^FILE {re.escape(relative_path)} SHA256 ([0-9a-f]{{64}})$",
+        repository_context,
+        re.MULTILINE,
+    )
+    if header is None:
+        raise ValueError("fixture proposal path is absent from bounded context")
+    return json.dumps(
+        {
+            "candidate_spec": None,
+            "proposed_steps": [],
+            "capability_requests": [
+                {
+                    "operation": "filesystem.write",
+                    "target": relative_path,
+                    "payload": {
+                        "content": replacement,
+                        "base_sha256": header.group(1),
+                    },
+                }
+            ],
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
 def _repository_observation(
     execution_id: str,
     snapshot: RepositorySnapshot,
@@ -910,6 +1198,21 @@ def _record_evidence(
                     "expected_value": condition.expected_value,
                 }
             ),
+        },
+    )
+
+
+def _record_constraint_evidence(
+    trail: _AuditTrail,
+    item: ConstraintEvidence,
+) -> None:
+    trail.append(
+        "evidence.recorded",
+        {
+            "evidence_id": item.id,
+            "constraint": item.constraint.statement,
+            "observation_id": item.observation_id,
+            "disposition": item.disposition.value,
         },
     )
 

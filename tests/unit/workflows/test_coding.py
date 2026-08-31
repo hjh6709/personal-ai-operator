@@ -1,4 +1,5 @@
 import hashlib
+import inspect
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,7 +10,7 @@ from pao.adapters.shell.test_runner import TrustedTestCommand
 from pao.domain.authority import AuthorityContext, ProjectPolicy, UserGrant
 from pao.domain.coding import CodeChange
 from pao.domain.status import ExecutionStatus, VerificationStatus
-from pao.workflows.coding import CodingTask, run_coding
+from pao.workflows.coding import CodingTask, run_coding, run_verified_coding
 from tests.support.coding_fixture import run_fixture
 from tests.support.git_fixture import failing_login_repository
 
@@ -25,6 +26,45 @@ def digest(value: str) -> str:
 
 
 class CodingWorkflowTest(unittest.TestCase):
+    def test_trusted_entrypoint_accepts_intent_not_execution_authority(self) -> None:
+        parameters = inspect.signature(run_verified_coding).parameters
+        forbidden = {
+            "worktree",
+            "authority",
+            "project_policy",
+            "provider",
+            "worker",
+            "capabilities",
+            "credential",
+            "argv",
+            "command",
+            "promotion",
+            "commit",
+            "push",
+            "pull_request",
+            "deploy",
+        }
+
+        self.assertEqual(
+            {"goal", "repository", "allowed_paths", "target_test"},
+            set(parameters),
+        )
+        self.assertTrue(forbidden.isdisjoint(parameters))
+
+    def test_trusted_fixture_entrypoint_composes_verified_zero_paid_run(self) -> None:
+        with failing_login_repository() as repository:
+            result = run_verified_coding(
+                "Authorize admin usernames with surrounding whitespace",
+                repository,
+                ("login.py",),
+                "tests.test_login.LoginTests.test_surrounding_whitespace",
+            )
+
+        self.assertEqual(ExecutionStatus.COMPLETED, result.execution_status)
+        self.assertEqual(VerificationStatus.VERIFIED, result.verification_status)
+        self.assertEqual(8, len(result.evidence_refs))
+        self.assertEqual(result.evidence_refs, result.result_card.evidence_trace)
+
     def test_scripted_change_is_verified_in_disposable_worktree(self) -> None:
         with failing_login_repository() as repository:
             source_before = inspect_repository(repository)
@@ -111,7 +151,7 @@ class CodingWorkflowTest(unittest.TestCase):
 
         self.assertEqual(ExecutionStatus.COMPLETED, result.execution_status)
         self.assertEqual(VerificationStatus.VERIFIED, result.verification_status)
-        self.assertEqual(6, len(result.evidence_refs))
+        self.assertEqual(8, len(result.evidence_refs))
         self.assertEqual(source_before, source_after)
         self.assertFalse(worktree.exists())
 
@@ -151,7 +191,7 @@ class CodingWorkflowTest(unittest.TestCase):
             for event in run.events
             if event.event_type == "evidence.recorded"
         )
-        self.assertEqual(6, len(evidence_events))
+        self.assertEqual(8, len(evidence_events))
         self.assertEqual(
             set(run.result.evidence_refs),
             {event.payload["evidence_id"] for event in evidence_events},
