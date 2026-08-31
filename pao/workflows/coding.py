@@ -1,17 +1,18 @@
 import hashlib
 from dataclasses import dataclass, replace
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Mapping
 from uuid import uuid4
 
 from pao.adapters.filesystem.mutate import ControlledFileWriter
 from pao.adapters.filesystem.observe import FileContentCapability
+from pao.adapters.filesystem.repository_read import RepositoryContextReadCapability
 from pao.adapters.model.capability import ModelGenerateCapability
 from pao.adapters.git.diff import GitDiffCapability
 from pao.adapters.git.repository import (
+    GitRepositoryInspectionCapability,
     RepositoryRejected,
     RepositorySnapshot,
-    inspect_repository,
 )
 from pao.adapters.git.worktree import GitWorktreeCapability
 from pao.adapters.persistence.sqlite_events import SqliteEventStore
@@ -48,6 +49,7 @@ from pao.ports.clock import SystemClock
 
 _WORKTREE_CONSEQUENCES = "create-and-clean-disposable-worktree"
 _WRITE_CONSEQUENCES = "apply-validated-code-change"
+_MAX_REPOSITORY_CONTEXT_BYTES = 128 * 1024
 
 
 @dataclass(frozen=True)
@@ -186,7 +188,11 @@ def run_coding(task: CodingTask) -> ExecutionResult:
     trail = _AuditTrail(store, task.authority.execution_id)
     trail.append("coding.started", {"goal_sha256": _sha256_text(task.goal)})
     try:
-        source_before = inspect_repository(task.repository)
+        source_before = _inspect_repository(
+            task.repository,
+            task.authority,
+            trail,
+        )
     except RepositoryRejected as error:
         result = _direct_result(
             ExecutionStatus.FAILED,
@@ -299,7 +305,11 @@ def run_coding(task: CodingTask) -> ExecutionResult:
         return _finish(store, trail, result)
 
     try:
-        source_after = inspect_repository(task.repository)
+        source_after = _inspect_repository(
+            task.repository,
+            task.authority,
+            trail,
+        )
         preserved = source_after == source_before
     except RepositoryRejected:
         source_after = None
@@ -383,7 +393,12 @@ def _run_in_worktree(
             ),
         )
 
-    files = _observe_allowed_files(working_root, task.allowed_paths)
+    files = _observe_allowed_files(
+        working_root,
+        task.allowed_paths,
+        working_authority,
+        trail,
+    )
     if task.worker is not None:
         if task.model_capability is None:
             return _WorkingOutcome(
@@ -727,16 +742,70 @@ def _run_change_set_readback(
 def _observe_allowed_files(
     root: Path,
     allowed_paths: tuple[str, ...],
+    authority: AuthorityContext,
+    trail: _AuditTrail,
 ) -> tuple[RepositoryFile, ...]:
+    capability = RepositoryContextReadCapability(
+        root,
+        allowed_paths,
+        max_total_bytes=_MAX_REPOSITORY_CONTEXT_BYTES,
+        clock=SystemClock(),
+    )
+    receipt = EffectBroker.with_capabilities(
+        {"filesystem.repository_context_read": capability},
+        policy_gate=_AuditedPolicyGate(
+            RulePolicyGate(trusted_working_state_roots=(root,)),
+            trail,
+        ),
+    ).invoke(
+        "filesystem.repository_context_read",
+        CapabilityRequest(
+            "filesystem.repository_context_read",
+            str(root),
+            {},
+        ),
+        authority,
+    )
+    if receipt.observation is None:
+        raise PermissionError("repository context read was denied")
+    raw_files = receipt.observation.facts.get("files")
+    if not isinstance(raw_files, list):
+        raise ValueError("repository context observation is malformed")
     files: list[RepositoryFile] = []
-    for relative_path in allowed_paths:
-        candidate = PurePosixPath(relative_path)
-        if candidate.is_absolute() or ".." in candidate.parts:
-            raise ValueError(f"allowed path is not normalized: {relative_path}")
-        path = root / relative_path
-        content = path.read_text(encoding="utf-8")
-        files.append(RepositoryFile(relative_path, _sha256_text(content), content))
+    for item in raw_files:
+        if not isinstance(item, dict):
+            raise ValueError("repository context file entry is malformed")
+        relative_path = item.get("relative_path")
+        digest = item.get("sha256")
+        content = item.get("content")
+        if not all(isinstance(value, str) for value in (relative_path, digest, content)):
+            raise ValueError("repository context file fields are malformed")
+        files.append(RepositoryFile(relative_path, digest, content))
     return tuple(files)
+
+
+def _inspect_repository(
+    root: Path,
+    authority: AuthorityContext,
+    trail: _AuditTrail,
+) -> RepositorySnapshot:
+    capability = GitRepositoryInspectionCapability(root, SystemClock())
+    receipt = EffectBroker.with_capabilities(
+        {"git.repository.inspect": capability},
+        policy_gate=_AuditedPolicyGate(RulePolicyGate(), trail),
+    ).invoke(
+        "git.repository.inspect",
+        CapabilityRequest("git.repository.inspect", str(root.absolute()), {}),
+        authority,
+    )
+    if receipt.observation is None:
+        raise PermissionError("repository inspection was denied")
+    facts = receipt.observation.facts
+    values = tuple(facts.get(key) for key in ("root", "head", "status", "tree_digest"))
+    if not all(isinstance(value, str) for value in values):
+        raise ValueError("repository inspection observation is malformed")
+    root_value, head, status, tree_digest = values
+    return RepositorySnapshot(Path(root_value), head, status, tree_digest)
 
 
 def _validate_scripted_changes(

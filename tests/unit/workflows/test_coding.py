@@ -42,11 +42,25 @@ class CodingWorkflowTest(unittest.TestCase):
                         execution_id="m2-scripted-workflow",
                         current_user_grants=(
                             UserGrant(
+                                "git.repository.inspect",
+                                str(repository),
+                                None,
+                                None,
+                                None,
+                            ),
+                            UserGrant(
                                 "git.worktree.create",
                                 str(worktree),
                                 "m2-coding-task",
                                 None,
                                 "create-and-clean-disposable-worktree",
+                            ),
+                            UserGrant(
+                                "filesystem.repository_context_read",
+                                str(worktree),
+                                None,
+                                None,
+                                None,
                             ),
                         ),
                         project_policy_refs=("m2-working-state",),
@@ -113,14 +127,17 @@ class CodingWorkflowTest(unittest.TestCase):
         )
         self.assertEqual(
             (
+                "git.repository.inspect",
                 "git.worktree.create",
                 "shell.test",
+                "filesystem.repository_context_read",
                 "filesystem.read",
                 "filesystem.write",
                 "shell.test",
                 "shell.test",
                 "filesystem.read",
                 "git.diff",
+                "git.repository.inspect",
             ),
             policy_operations,
         )

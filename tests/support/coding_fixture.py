@@ -254,11 +254,25 @@ def _authority(
 ) -> AuthorityContext:
     grants = [
         UserGrant(
+            "git.repository.inspect",
+            str(repository),
+            None,
+            None,
+            None,
+        ),
+        UserGrant(
             "git.worktree.create",
             str(worktree),
             "m2-coding-task",
             None,
             "create-and-clean-disposable-worktree",
+        ),
+        UserGrant(
+            "filesystem.repository_context_read",
+            str(worktree),
+            None,
+            None,
+            None,
         ),
     ]
     if include_model:

@@ -3,12 +3,78 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from pao.adapters.git.repository import RepositoryRejected, inspect_repository
+from pao.adapters.git.repository import (
+    GitRepositoryInspectionCapability,
+    RepositoryRejected,
+    inspect_repository,
+)
+from pao.core.effect_broker import EffectBroker
+from pao.domain.authority import AuthorityContext, UserGrant
 from pao.domain.coding import CodingFailureCode
+from pao.domain.effect import CapabilityRequest
+from pao.ports.clock import SystemClock
 from tests.support.git_fixture import failing_login_repository
 
 
 class GitRepositoryInspectionTest(unittest.TestCase):
+    def test_policy_denial_performs_no_git_inspection(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            git_calls: list[tuple[str, ...]] = []
+            capability = GitRepositoryInspectionCapability(
+                root,
+                SystemClock(),
+                git_command=lambda repository, args: git_calls.append(args),
+            )
+
+            receipt = EffectBroker.with_capabilities(
+                {"git.repository.inspect": capability}
+            ).invoke(
+                "git.repository.inspect",
+                CapabilityRequest("git.repository.inspect", str(root), {}),
+                AuthorityContext("denied-inspection", (), (), None),
+            )
+
+        self.assertIsNone(receipt.observation)
+        self.assertEqual([], git_calls)
+
+    def test_brokered_inspection_preserves_current_repository_fingerprint(self) -> None:
+        with failing_login_repository() as repository:
+            capability = GitRepositoryInspectionCapability(repository, SystemClock())
+            receipt = EffectBroker.with_capabilities(
+                {"git.repository.inspect": capability}
+            ).invoke(
+                "git.repository.inspect",
+                CapabilityRequest(
+                    "git.repository.inspect",
+                    str(repository),
+                    {},
+                ),
+                AuthorityContext(
+                    "allowed-inspection",
+                    (
+                        UserGrant(
+                            "git.repository.inspect",
+                            str(repository),
+                            None,
+                            None,
+                            None,
+                        ),
+                    ),
+                    (),
+                    None,
+                ),
+            )
+            direct = inspect_repository(repository)
+
+        self.assertEqual(str(direct.root), receipt.observation.facts["root"])
+        self.assertEqual(direct.head, receipt.observation.facts["head"])
+        self.assertEqual(direct.status, receipt.observation.facts["status"])
+        self.assertEqual(
+            direct.tree_digest,
+            receipt.observation.facts["tree_digest"],
+        )
+
     def test_clean_repository_returns_root_head_and_source_fingerprint(self) -> None:
         with failing_login_repository() as repository:
             snapshot = inspect_repository(repository)
